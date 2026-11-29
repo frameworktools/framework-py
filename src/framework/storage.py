@@ -567,6 +567,7 @@ def publish(
     model: Any = None,
     display: Mapping[str, bool] | None = None,
     rows: int | Mapping[str, int] | None = None,
+    background: str | None = None,
 ) -> str | list[str]:
     """Publish an artifact to a named destination or the project default.
 
@@ -624,6 +625,12 @@ def publish(
             summaries can show values such as the most frequent strings. A storage bucket
             (``to="bucket"``) takes no ``rows``: its plain CSV can't record which rows were
             sent. Default: every row.
+        background: Matplotlib, seaborn, and ArviZ figures only. ``"transparent"`` (the
+            default) saves the figure with no canvas, so it takes the color of the page that
+            shows it, light or dark. White figure and axes backgrounds, matplotlib's
+            defaults, are cleared; other colors, such as seaborn's grey grid or a dark
+            style, stay. ``"keep"`` saves the figure on white, as before. Altair charts
+            are unchanged.
         allow_private: Deprecated name for ``include_private``.
 
     Returns:
@@ -645,6 +652,9 @@ def publish(
     if rows is not None and isinstance(source, (str, Path)):
         raise FrameworkError("rows applies to DataFrames, Series, and numpy arrays, not files.")
     display_settings(display)
+    from framework import _artifacts
+
+    _artifacts.figure_background_choice(background)
     selected = None if to == "bucket" else destination(to, connection)
     if selected is not None:
         visibility = visibility or selected.options.get("visibility")
@@ -705,7 +715,10 @@ def publish(
         from framework._artifacts import table_slice
 
         source = table_slice(source, rows)
-    with tempfile.TemporaryDirectory(prefix="fw_publish_bundle_") as temp:
+    with (
+        _artifacts.figure_background(background),
+        tempfile.TemporaryDirectory(prefix="fw_publish_bundle_") as temp,
+    ):
         bundle = Path(temp) / "bundle"
         manifest = build_bundle(
             source,

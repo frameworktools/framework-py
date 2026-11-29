@@ -7,6 +7,7 @@ covers pandas and numpy only.
 from __future__ import annotations
 
 import json
+import re
 from datetime import date
 from pathlib import Path
 from typing import Any
@@ -789,6 +790,72 @@ def test_matplotlib_svg_and_png_fallback(tmp_path: Path, monkeypatch: pytest.Mon
     assert path.name == "figure.png"
     assert path.read_bytes().startswith(b"\x89PNG")
     assert not (tmp_path / "figure.svg").exists()
+
+
+def _white_fills(svg: str) -> int:
+    return len(re.findall(r"fill:\s*#ffffff", svg, flags=re.IGNORECASE))
+
+
+def test_figures_have_no_canvas_by_default(tmp_path: Path) -> None:
+    pytest.importorskip("matplotlib")
+    from matplotlib.figure import Figure
+
+    figure = Figure()
+    axes = figure.subplots()
+    axes.plot([1, 2], [3, 4])
+    svg = storage._artifact_file(figure, tmp_path, cloud=True).read_text()
+    assert _white_fills(svg) == 0
+    # The figure is untouched afterwards
+    assert figure.patch.get_facecolor() == (1.0, 1.0, 1.0, 1.0)
+    assert axes.patch.get_facecolor() == (1.0, 1.0, 1.0, 1.0)
+
+
+def test_background_keep_saves_on_white(tmp_path: Path) -> None:
+    pytest.importorskip("matplotlib")
+    from matplotlib.figure import Figure
+
+    figure = Figure()
+    figure.subplots().plot([1, 2], [3, 4])
+    with _artifacts.figure_background("keep"):
+        svg = storage._artifact_file(figure, tmp_path, cloud=True).read_text()
+    assert _white_fills(svg) >= 2
+    with pytest.raises(fw.FrameworkError, match="transparent"):
+        _artifacts.figure_background_choice("white")
+    assert _artifacts.figure_background_choice(None) == "transparent"
+
+
+def test_author_colors_stay(tmp_path: Path) -> None:
+    pytest.importorskip("matplotlib")
+    from matplotlib.figure import Figure
+
+    figure = Figure(facecolor="#202020")
+    axes = figure.subplots()
+    axes.set_facecolor("#eaeaf2")
+    axes.plot([1, 2], [3, 4])
+    svg = storage._artifact_file(figure, tmp_path, cloud=True).read_text().lower()
+    assert "#202020" in svg and "#eaeaf2" in svg
+
+
+def test_png_fallback_is_transparent(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    pytest.importorskip("matplotlib")
+    import matplotlib.image as mpimg
+    from matplotlib.figure import Figure
+
+    figure = Figure()
+    figure.subplots().plot([1, 2], [3, 4])
+    monkeypatch.setattr(_artifacts, "SVG_LIMIT", 10)
+    path = storage._artifact_file(figure, tmp_path, cloud=True)
+    assert path.name == "figure.png"
+    assert mpimg.imread(path)[0, 0, 3] == 0
+    path.unlink()
+    with _artifacts.figure_background("keep"):
+        path = storage._artifact_file(figure, tmp_path, cloud=True)
+    assert mpimg.imread(path)[0, 0, 3] == 1
+
+
+def test_publish_checks_background(project: Path) -> None:
+    with pytest.raises(fw.FrameworkError, match="transparent"):
+        storage.publish(pd.DataFrame({"x": [1]}), background="none")
 
 
 def test_seaborn_grids(tmp_path: Path) -> None:

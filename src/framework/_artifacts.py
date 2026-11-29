@@ -15,7 +15,8 @@ import itertools
 import json
 import math
 import re
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from contextvars import ContextVar
 from datetime import date, datetime
 from pathlib import Path
 from typing import Any
@@ -1470,18 +1471,85 @@ def is_figure(source: Any) -> bool:
     return _from(source, "matplotlib", "seaborn") and _figure(source) is not None
 
 
+BACKGROUNDS = ("transparent", "keep")
+
+_background: ContextVar[str] = ContextVar("framework_figure_background", default="transparent")
+
+
+def figure_background_choice(background: str | None) -> str:
+    """Check a ``background`` argument; ``None`` keeps the current choice."""
+    if background is None:
+        return _background.get()
+    if background not in BACKGROUNDS:
+        raise FrameworkError('background must be "transparent" or "keep".')
+    return background
+
+
+@contextlib.contextmanager
+def figure_background(background: str | None) -> Iterator[None]:
+    """Save figures with this background while the block runs."""
+    token = _background.set(figure_background_choice(background))
+    try:
+        yield
+    finally:
+        _background.reset(token)
+
+
+def _white(color: Any) -> bool:
+    from matplotlib.colors import to_rgba
+
+    try:
+        return tuple(to_rgba(color)) == (1.0, 1.0, 1.0, 1.0)
+    except ValueError:
+        return False
+
+
+@contextlib.contextmanager
+def _unpainted(figure: Any) -> Iterator[None]:
+    """Clear the figure's and axes' white backgrounds while saving, then restore them.
+
+    White is matplotlib's default canvas, so the figure takes the page's color. A face
+    the author chose, such as seaborn's grey grid or a dark style, stays.
+    """
+    # A seaborn grid saves through the matplotlib Figure it holds
+    if not hasattr(figure, "patch"):
+        figure = getattr(figure, "figure", None) or getattr(figure, "fig", None)
+    if not hasattr(figure, "patch"):
+        yield
+        return
+    patches = [figure.patch, *(axes.patch for axes in figure.axes)]
+    cleared = [(patch, patch.get_facecolor()) for patch in patches if _white(patch.get_facecolor())]
+    edge = figure.patch.get_edgecolor()
+    try:
+        for patch, _ in cleared:
+            patch.set_facecolor("none")
+        if _white(edge):
+            figure.patch.set_edgecolor("none")
+        yield
+    finally:
+        for patch, color in cleared:
+            patch.set_facecolor(color)
+        figure.patch.set_edgecolor(edge)
+
+
 def save_figure(source: Any, directory: Path, svg: bool = True) -> Path:
-    """Save a matplotlib-backed figure as SVG, or PNG when SVG is too large."""
+    """Save a matplotlib-backed figure as SVG, or PNG when SVG is too large.
+
+    The figure has no canvas unless ``publish(background="keep")``: white figure and
+    axes backgrounds are cleared, and other colors stay.
+    """
     figure = _figure(source)
-    options: dict[str, Any] = {"bbox_inches": "tight", "facecolor": "white"}
-    if svg:
-        path = directory / "figure.svg"
-        figure.savefig(path, format="svg", **options)
-        if path.stat().st_size <= SVG_LIMIT:
-            return path
-        path.unlink()
-    path = directory / "figure.png"
-    figure.savefig(path, format="png", dpi=300 if svg else 150, **options)
+    keep = _background.get() == "keep"
+    options: dict[str, Any] = {"bbox_inches": "tight", "facecolor": "white" if keep else "auto"}
+    with contextlib.nullcontext() if keep else _unpainted(figure):
+        if svg:
+            path = directory / "figure.svg"
+            figure.savefig(path, format="svg", **options)
+            if path.stat().st_size <= SVG_LIMIT:
+                return path
+            path.unlink()
+        path = directory / "figure.png"
+        figure.savefig(path, format="png", dpi=300 if svg else 150, **options)
     return path
 
 
