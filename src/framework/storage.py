@@ -621,7 +621,9 @@ def publish(
             column summaries still cover every row, and the reader names the rows it shows.
             Use this rather than ``publish(df.head())``, which publishes a 5-row table.
             A sensitive project still asks before publishing a slice or a profile, since
-            summaries can show values such as the most frequent strings. Default: every row.
+            summaries can show values such as the most frequent strings. A storage bucket
+            (``to="bucket"``) takes no ``rows``: its plain CSV can't record which rows were
+            sent. Default: every row.
         allow_private: Deprecated name for ``include_private``.
 
     Returns:
@@ -666,6 +668,13 @@ def publish(
             )
     else:
         driver = _target(connection, to)
+        # A plain CSV in a storage bucket can't record which rows a slice holds
+        if rows is not None and driver != "cloud":
+            raise FrameworkError(
+                "rows works with Framework Cloud and bundle destinations (folder, GitHub Pages, "
+                "and S3 destinations in publish.destinations), which record the rows sent. A "
+                "storage bucket upload is a plain CSV. Publish to one of those, or leave out rows."
+            )
         validate(Destination(driver, driver, {}), visibility, password, collection)
     fitted = None
     if model is not None:
