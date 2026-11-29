@@ -165,6 +165,17 @@ fw.publish(results_table, to="cloud", slug="estimates")
 fw.publish(fitted_model, to="cloud", slug="adjusted-model", password="reviewer-password")
 ```
 
+`rows` publishes some of a table's rows. The row count and column profiles still cover every row, and the reader names the rows it shows:
+
+```python
+fw.publish(penguins, rows=20)                         # The first 20 rows
+fw.publish(penguins, rows={"first": 3, "last": 3})    # Both ends, with a gap row between them
+fw.publish(penguins, rows={"last": 5})                # The last 5 rows
+fw.publish(penguins, rows=0)                          # The column profile alone, with no rows
+```
+
+Use `rows` in place of `df.head()`, which publishes a 5-row table, or `df.info()`, which returns None. In a project with `security: sensitive: true`, a slice and a profile are confirmed like any DataFrame: column profiles can show values such as the most frequent strings.
+
 A Bambi model's `fit()` returns its posterior; publish the posterior with the model:
 
 ```python

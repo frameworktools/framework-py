@@ -15,7 +15,7 @@ import itertools
 import json
 import math
 import re
-from collections.abc import Callable, Iterable, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from datetime import date, datetime
 from pathlib import Path
 from typing import Any
@@ -222,13 +222,83 @@ def frame_for_export(frame: pd.DataFrame) -> pd.DataFrame:
     return frame
 
 
+_ROWS_HELP = (
+    "rows takes a count of first rows (rows=20), first and last counts "
+    '(rows={"first": 3, "last": 3}), or 0 for the column profile alone.'
+)
+
+
+def rows_slice(rows: Any, count: int) -> dict[str, int] | None:
+    """The rows ``publish(rows=)`` sends, as first and last counts within ``count`` rows.
+
+    None means every row: no ``rows``, or a slice that covers them all.
+    """
+    if rows is None:
+        return None
+
+    def whole(value: Any) -> int:
+        if isinstance(value, bool) or not isinstance(value, (int, np.integer)) or value < 0:
+            raise FrameworkError(_ROWS_HELP)
+        return int(value)
+
+    if isinstance(rows, Mapping):
+        if not rows or set(rows) - {"first", "last"}:
+            raise FrameworkError(_ROWS_HELP)
+        first, last = whole(rows.get("first", 0)), whole(rows.get("last", 0))
+    else:
+        first, last = whole(rows), 0
+    first = min(first, count)
+    last = min(last, count - first)
+    if first + last >= count:
+        return None
+    return {"first": first, "last": last}
+
+
+class TableSlice:
+    """A table-like object with the rows ``publish(rows=)`` sends.
+
+    Its table keeps the full row count and column summaries; see ``table()``.
+    """
+
+    def __init__(self, source: Any, frame: pd.DataFrame, rows: dict[str, int]) -> None:
+        self.source = source
+        self.frame = frame
+        self.first = rows["first"]
+        self.last = rows["last"]
+
+    def positions(self) -> list[int]:
+        count = len(self.frame)
+        return list(range(self.first)) + list(range(count - self.last, count))
+
+    def rows(self) -> pd.DataFrame:
+        return self.frame.iloc[self.positions()].reset_index(drop=True)
+
+
+def table_slice(source: Any, rows: Any) -> Any:
+    """Wrap a table-like ``source`` for ``publish(rows=)``, or return it when every row is sent."""
+    frame = as_frame(source)
+    if frame is None or _anova(frame):
+        raise FrameworkError(
+            "rows applies to DataFrames, Series, and numpy arrays, not "
+            f"{'ANOVA tables' if frame is not None else type(source).__name__}."
+        )
+    exported = frame_for_export(frame)
+    sliced = rows_slice(rows, len(exported))
+    return source if sliced is None else TableSlice(source, exported, sliced)
+
+
 def table(
     frame: pd.DataFrame,
     title: str,
     role: str | None = None,
     summarize: bool = False,
+    rows: dict[str, int] | None = None,
 ) -> dict[str, Any]:
-    """Return one ``tables[]`` entry. The frame's index is not exported."""
+    """Return one ``tables[]`` entry. The frame's index is not exported.
+
+    With ``rows``, the entry holds those first and last rows; ``row_count``
+    counts them, and ``total_rows`` and the column summaries cover the frame.
+    """
     if len(frame.columns) == 0:
         raise FrameworkError("Artifact tables require at least one column.")
     columns: list[dict[str, Any]] = []
@@ -239,7 +309,11 @@ def table(
         if summarize and position < SUMMARY_COLUMNS:
             column["summary"] = _summary(series, kind)
         columns.append(column)
-    rows = [
+    shown = frame
+    if rows is not None:
+        count = len(frame)
+        shown = frame.iloc[list(range(rows["first"])) + list(range(count - rows["last"], count))]
+    values = [
         [
             None
             if scalar(value) is None
@@ -248,12 +322,22 @@ def table(
             else scalar(value)
             for i, value in enumerate(row)
         ]
-        for row in frame.itertuples(index=False, name=None)
+        for row in shown.itertuples(index=False, name=None)
     ]
     result: dict[str, Any] = {"title": title}
     if role is not None:
         result["role"] = role
-    return result | {"columns": columns, "rows": rows, "row_count": len(frame)}
+    result |= {"columns": columns, "rows": values, "row_count": len(shown)}
+    if rows is not None:
+        result["total_rows"] = len(frame)
+        result["slice"] = (
+            dict(rows)
+            if rows["first"] and rows["last"]
+            else {"last": rows["last"]}
+            if rows["last"]
+            else {"first": rows["first"]}
+        )
+    return result
 
 
 def _numpy_frame(array: np.ndarray[Any, Any]) -> pd.DataFrame:
@@ -272,6 +356,8 @@ def _numpy_frame(array: np.ndarray[Any, Any]) -> pd.DataFrame:
 
 def as_frame(source: Any) -> pd.DataFrame | None:
     """Convert table-like objects to pandas, or return None."""
+    if isinstance(source, TableSlice):
+        return source.rows()
     if isinstance(source, pd.DataFrame):
         return source
     if isinstance(source, pd.Series):
@@ -1302,6 +1388,14 @@ def _structured(source: Any) -> dict[str, Any] | None:
         from framework import dags
 
         return dags.structured(source)
+    if isinstance(source, TableSlice):
+        entry = table(
+            source.frame,
+            "Table",
+            summarize=True,
+            rows={"first": source.first, "last": source.last},
+        )
+        return _document(source.source, "table") | {"tables": [entry]}
     frame = as_frame(source)
     if frame is not None:
         return _table_document(source, frame)

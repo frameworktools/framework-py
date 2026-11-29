@@ -566,6 +566,7 @@ def publish(
     share_unlisted: bool = False,
     model: Any = None,
     display: Mapping[str, bool] | None = None,
+    rows: int | Mapping[str, int] | None = None,
 ) -> str | list[str]:
     """Publish an artifact to a named destination or the project default.
 
@@ -577,9 +578,10 @@ def publish(
             the Bambi model that produced it, through ``model``), matplotlib Figures and Axes
             (including ArviZ plots), seaborn plots and grids, plotly Figures, and altair
             charts. On Framework Cloud, tables become typed tables with column summaries
-            (every row is kept), tests and models become structured summaries, and static
-            plots become SVG. Model exports carry coefficients, importance, and fit
-            statistics, never observations, residuals, posterior draws, or serialized models.
+            (every row is kept, or the rows named by ``rows``), tests and models become
+            structured summaries, and static plots become SVG. Model exports carry
+            coefficients, importance, and fit statistics, never observations, residuals,
+            posterior draws, or serialized models.
             A ``networkx.DiGraph`` becomes a DAG (see ``publish_dag()``).
             Buckets receive CSV tables, PNG figures, and HTML model summaries; Styler tables,
             plotly figures, and altair charts keep their HTML or Vega-Lite form everywhere.
@@ -613,6 +615,13 @@ def publish(
         display: What embeds show, on Framework Cloud: settings by name, such as
             ``{"legend": False, "code": True}``. True shows an item and False hides it;
             settings left out keep their value. Other destinations ignore it.
+        rows: DataFrames, Series, and numpy arrays only. The rows to send: ``20`` sends
+            the first 20, ``{"first": 3, "last": 3}`` the first and last 3, ``{"last": 5}``
+            the last 5, and ``0`` none, for the column profile alone. The row count and
+            column summaries still cover every row, and the reader names the rows it shows.
+            Use this rather than ``publish(df.head())``, which publishes a 5-row table.
+            A sensitive project still asks before publishing a slice or a profile, since
+            summaries can show values such as the most frequent strings. Default: every row.
         allow_private: Deprecated name for ``include_private``.
 
     Returns:
@@ -631,6 +640,8 @@ def publish(
 
     if share_unlisted and collection is None:
         raise FrameworkError("share_unlisted requires a collection.")
+    if rows is not None and isinstance(source, (str, Path)):
+        raise FrameworkError("rows applies to DataFrames, Series, and numpy arrays, not files.")
     display_settings(display)
     selected = None if to == "bucket" else destination(to, connection)
     if selected is not None:
@@ -680,6 +691,11 @@ def publish(
         )
     if fitted is not None:
         source = fitted
+    # Some of a table's rows, with counts and column summaries over all of them
+    if rows is not None:
+        from framework._artifacts import table_slice
+
+        source = table_slice(source, rows)
     with tempfile.TemporaryDirectory(prefix="fw_publish_bundle_") as temp:
         bundle = Path(temp) / "bundle"
         manifest = build_bundle(
