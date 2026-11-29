@@ -68,7 +68,27 @@ def test_a_slice_that_covers_every_row_sends_the_whole_table() -> None:
     assert _artifacts.rows_slice(np.int64(2), 9) == {"first": 2, "last": 0}
 
 
-@pytest.mark.parametrize("rows", [-1, 1.5, "3", True, [1, 2], {"middle": 2}, {}, {"first": None}])
+@pytest.mark.parametrize(
+    "rows",
+    [
+        -1,
+        1.5,
+        3.0,
+        "3",
+        True,
+        np.bool_(True),
+        [1, 2],
+        (3,),
+        {"middle": 2},
+        {},
+        {"first": None},
+        {"first": True, "last": 2},
+        {"first": 1, "middle": None},
+        {"first": [1, 2]},
+        {"last": -1},
+        {1: 3},
+    ],
+)
 def test_rows_rejects_counts_it_cannot_read(rows: Any) -> None:
     with pytest.raises(FrameworkError, match="rows takes"):
         _artifacts.table_slice(pd.DataFrame({"id": range(5)}), rows)
@@ -105,9 +125,11 @@ def test_a_folder_destination_bundles_the_slice_and_its_csv_holds_the_sent_rows(
         }
     }
     monkeypatch.setattr(
-        importlib.import_module("framework.settings"), "settings_read", lambda: config
+        importlib.import_module("framework.settings"),
+        "settings_read",
+        lambda *_args, **_kwargs: config,
     )
-    monkeypatch.setattr("framework.storage.settings_read", lambda: config)
+    monkeypatch.setattr("framework.storage.settings_read", lambda *_args, **_kwargs: config)
     monkeypatch.setattr("framework.cloud.project_token", lambda: None)
     fw.publish(pd.DataFrame({"id": range(1, 51)}), slug="ids", rows={"first": 2, "last": 2})
     target = site / "ids"
@@ -141,3 +163,12 @@ def test_a_sensitive_project_still_confirms_a_slice_and_a_profile(
     with pytest.raises(FrameworkError, match="include_private=True"):
         fw.publish(pd.DataFrame({"n": range(10)}), slug="counts", rows=rows)
     assert not (project / "site").exists()
+
+
+@pytest.mark.parametrize("to", ["bucket", None])
+def test_a_storage_bucket_refuses_rows(
+    project: Path, monkeypatch: pytest.MonkeyPatch, to: str | None
+) -> None:
+    monkeypatch.setattr("framework.storage.bucket_configs", lambda: {"lab": {"bucket": "b"}})
+    with pytest.raises(FrameworkError, match="works with Framework Cloud and bundle destinations"):
+        fw.publish(pd.DataFrame({"id": range(10)}), rows=3, to=to)
