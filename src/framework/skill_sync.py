@@ -32,6 +32,15 @@ EXCLUDED = {
 }
 
 
+# Files an operating system leaves in folders (Finder, Explorer, AppleDouble). A local
+# scan skips them, so they never mark a skill edited. R: .skill_os_junk().
+OS_JUNK = {".ds_store", "thumbs.db", "ehthumbs.db", "desktop.ini", "icon\r"}
+
+
+def _os_junk(name: str) -> bool:
+    return name.lower() in OS_JUNK or name.startswith("._")
+
+
 def _excluded(name: str) -> bool:
     return (
         name.lower() in EXCLUDED
@@ -120,14 +129,17 @@ def _raise(error: OSError) -> None:
 
 
 def scan(path: Path) -> list[dict[str, Any]]:
-    """A skill folder's syncable files. Excluded names (``.env``, keys, ``.git``, ...) are
-    skipped; symlinks and unreadable folders are errors."""
+    """A skill folder's syncable files. Operating system files (``.DS_Store``, ``._*``, ...)
+    are skipped first, even as symlinks or folders, then excluded names (``.env``, keys,
+    ``.git``, ...); other symlinks and unreadable folders are errors."""
     if path.is_symlink():
         raise ValueError("Skill symlinks are unsupported")
     files = []
     windows = _windows()
     executable_paths = _executable_paths(path / ".framework-skill.json") if windows else set()
     for directory, dirs, names in os.walk(path, onerror=_raise, followlinks=False):
+        dirs[:] = [name for name in dirs if not _os_junk(name)]
+        names[:] = [name for name in names if not _os_junk(name)]
         for name in dirs + names:
             if (Path(directory) / name).is_symlink():
                 raise ValueError("Skill symlinks are unsupported")

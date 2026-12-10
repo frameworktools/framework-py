@@ -219,3 +219,54 @@ def test_a_rollback_moves_what_it_wrote_aside_and_keeps_a_later_edit(tmp_path, m
     [(target, saved)] = caught.value.kept
     assert target == ".claude/skills/x" and saved in str(caught.value)
     assert "My edit" in (tmp_path / saved / "SKILL.md").read_text()
+
+
+def test_scan_skips_os_junk_at_every_depth(tmp_path):
+    """As R's .skill_os_junk(): Finder, Explorer, and AppleDouble files are skipped before
+    the symlink, size, and exclusion checks, and a junk folder is skipped whole."""
+    folder = write_skill(tmp_path)
+    clean = bundle_hash(scan(folder))
+    (folder / "scripts/nested").mkdir(parents=True)
+    (folder / "scripts/nested/run.sh").write_text("echo hi\n")
+    with_scripts = scan(folder)
+    junk = [".DS_Store", "Thumbs.db", "THUMBS.DB", "ehthumbs.db", "Desktop.ini", "._SKILL.md"]
+    if os.name != "nt":
+        junk.append("Icon\r")
+    for where in (folder, folder / "scripts", folder / "scripts/nested"):
+        for name in junk:
+            (where / name).write_bytes(b"\x00junk")
+    # A junk folder is skipped whole: its symlink and oversized file are never checked
+    (folder / "._resources").mkdir()
+    (folder / "._resources/big.bin").write_bytes(b"\x00" * (4 * 1024 * 1024 + 1))
+    (folder / "assets/ehthumbs.db").mkdir(parents=True)
+    (folder / "assets/ehthumbs.db/link").symlink_to(folder / "SKILL.md")
+    # A junk name that is a symlink is skipped too
+    (folder / "assets/._run.sh").symlink_to(folder / "SKILL.md")
+    assert scan(folder) == with_scripts
+    # Junk alone never marks a skill edited
+    bare = write_skill(tmp_path / "other")
+    for name in junk:
+        (bare / name).write_bytes(b"\x00junk")
+    assert bundle_hash(scan(bare)) == clean
+
+
+@pytest.mark.parametrize(
+    "name", ["Icon", "_.DS_Store", ".DS_Store.bak", "x._y", "thumbs.db.txt", ".-junk"]
+)
+def test_scan_keeps_names_that_only_look_like_os_junk(tmp_path, name):
+    folder = write_skill(tmp_path)
+    (folder / name).write_text("kept\n")
+    assert name in [file["path"] for file in scan(folder)]
+
+
+def test_scan_skips_dot_underscore_names(tmp_path):
+    folder = write_skill(tmp_path)
+    (folder / "._notes").write_text("skipped\n")
+    assert [file["path"] for file in scan(folder)] == ["SKILL.md"]
+
+
+def test_server_bundle_hash_does_not_filter_os_junk(tmp_path):
+    folder = write_skill(tmp_path)
+    local = scan(folder)
+    junk = {"path": ".DS_Store", "content": base64.b64encode(b"x").decode(), "executable": False}
+    assert bundle_hash([*local, junk]) != bundle_hash(local)
