@@ -322,7 +322,7 @@ def test_project_settings_preserve_named_destinations(tmp_path: Path, layout: st
 
 
 @pytest.mark.parametrize("route", ["explicit", "default", "legacy"])
-def test_cloud_uses_common_bundle_before_legacy_upload(
+def test_cloud_uploads_without_building_a_bundle(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, route: str
 ) -> None:
     import framework.publish_bundle as bundles
@@ -346,7 +346,6 @@ def test_cloud_uses_common_bundle_before_legacy_upload(
         return manifest
 
     def upload(path: Path, **kwargs: Any) -> str:
-        assert built[0]["schema"] == "framework.bundle/v1"
         assert json.loads(path.read_text())["schema"] == "framework.artifact/v1"
         return "https://cloud.example/d/table"
 
@@ -355,7 +354,8 @@ def test_cloud_uses_common_bundle_before_legacy_upload(
     assert (
         fw.publish(pd.DataFrame({"value": [1.2345]}), to="cloud") == "https://cloud.example/d/table"
     )
-    assert len(built) == 1
+    # The cloud takes the artifact itself; a bundle would render a notebook a second time
+    assert built == []
 
 
 @pytest.mark.parametrize("status", [True, None, "denied"])
@@ -624,3 +624,49 @@ def test_layout_is_checked(monkeypatch: pytest.MonkeyPatch) -> None:
         validate(Destination("x", "folder", {"path": "x", "layout": "flat"}), None, None, None)
     with pytest.raises(fw.FrameworkError, match="folder destinations only"):
         validate(Destination("x", "s3", {"layout": "site-root"}), None, None, None)
+
+
+def test_folder_refuses_a_folder_it_did_not_publish(tmp_path: Path) -> None:
+    """A slug folder without a bundle artifact.json is someone else's: nothing is removed."""
+    bundle = tmp_path / "bundle"
+    build_bundle(pd.DataFrame({"x": [1]}), bundle, slug="guide")
+    site = tmp_path / "docs"
+    (site / "guide").mkdir(parents=True)
+    (site / "guide" / "intro.md").write_text("mine\n", encoding="utf-8")
+    with pytest.raises(fw.FrameworkError, match="not published by Framework"):
+        folder_deliver(bundle, site)
+    assert sorted(p.name for p in (site / "guide").iterdir()) == ["intro.md"]
+    assert not (site / "index.html").exists()
+
+
+def test_folder_refuses_an_index_it_did_not_write(tmp_path: Path) -> None:
+    bundle = tmp_path / "bundle"
+    build_bundle(pd.DataFrame({"x": [1]}), bundle, slug="table")
+    site = tmp_path / "site"
+    site.mkdir()
+    (site / "index.html").write_text("<h1>My site</h1>", encoding="utf-8")
+    with pytest.raises(fw.FrameworkError, match=r"index\.html"):
+        folder_deliver(bundle, site)
+    assert (site / "index.html").read_text(encoding="utf-8") == "<h1>My site</h1>"
+    assert not (site / "table").exists()
+
+
+def test_folder_republish_removes_only_the_previous_files(tmp_path: Path) -> None:
+    site = tmp_path / "site"
+    first = tmp_path / "first"
+    build_bundle(pd.DataFrame({"x": [1]}), first, slug="table")
+    folder_deliver(first, site)
+    target = site / "table"
+    (target / "notes.txt").write_text("kept\n", encoding="utf-8")
+    second = tmp_path / "second"
+    figure = tmp_path / "plot.svg"
+    figure.write_text("<svg xmlns='http://www.w3.org/2000/svg'/>", encoding="utf-8")
+    build_bundle(figure, second, slug="table")
+    receipt = folder_deliver(second, site)
+    assert receipt["version"] == 2
+    assert (target / "notes.txt").read_text(encoding="utf-8") == "kept\n"
+    assert not (target / "data.csv").exists()
+    assert (target / "plot.svg").is_file()
+    assert (target / "v" / "1" / "data.csv").is_file()
+    # The index fw wrote is rewritten
+    assert json.loads((site / "index.json").read_text())[0]["slug"] == "table"

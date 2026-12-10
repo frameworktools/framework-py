@@ -15,6 +15,7 @@ import functools
 import os
 import pickle
 import re
+import tempfile
 import warnings
 from collections.abc import Callable
 from datetime import datetime
@@ -159,30 +160,36 @@ def _store(
         path.parent.mkdir(parents=True, exist_ok=True)
         inform(f"Creating cache directory: {path.parent}")
 
-    if is_frame:
-        value.to_parquet(path)  # type: ignore[attr-defined]
-    else:
-        with path.open("wb") as handle:
-            pickle.dump(value, handle)
-
-    hours = normalize_expire_after(expire_after, _default_expire())
-    now = db.timestamp()
-    expire_at = now + hours * 3600 if hours is not None else None
-    root = project_root()
-    record = (relative_to_root(path, root), file_hash(path), expire_at, now)
-    with db.connect(root) as connection:
-        if connection.execute("SELECT 1 FROM cache WHERE name = ?", (name,)).fetchone():
-            connection.execute(
-                "UPDATE cache SET file_path = ?, hash = ?, expire_at = ?, last_read_at = ?, "
-                "updated_at = ? WHERE name = ?",
-                (*record, now, name),
-            )
-        else:
-            connection.execute(
-                "INSERT INTO cache (name, file_path, hash, expire_at, last_read_at, created_at, "
-                "updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
-                (name, *record, now, now),
-            )
+    # Written beside the file, then moved into place while holding framework.db's write
+    # lock, so a reader never sees half a file and the recorded hash is the file's
+    handle, temporary = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
+    try:
+        with os.fdopen(handle, "wb") as stream:
+            if is_frame:
+                value.to_parquet(stream)  # type: ignore[attr-defined]
+            else:
+                pickle.dump(value, stream)
+        hours = normalize_expire_after(expire_after, _default_expire())
+        now = db.timestamp()
+        expire_at = now + hours * 3600 if hours is not None else None
+        root = project_root()
+        record = (relative_to_root(path, root), file_hash(Path(temporary)), expire_at, now)
+        with db.connect(root, write=True) as connection:
+            Path(temporary).replace(path)
+            if connection.execute("SELECT 1 FROM cache WHERE name = ?", (name,)).fetchone():
+                connection.execute(
+                    "UPDATE cache SET file_path = ?, hash = ?, expire_at = ?, last_read_at = ?, "
+                    "updated_at = ? WHERE name = ?",
+                    (*record, now, name),
+                )
+            else:
+                connection.execute(
+                    "INSERT INTO cache (name, file_path, hash, expire_at, last_read_at, "
+                    "created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                    (name, *record, now, now),
+                )
+    finally:
+        Path(temporary).unlink(missing_ok=True)
     _depends.record(name, dependencies)
     return value
 

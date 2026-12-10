@@ -437,8 +437,10 @@ Each `to="github"` call:
 
 Publishing never runs automatically, and every publishing call checks candidate paths before upload. A path counts as private when:
 
-- Any directory segment equals `private` or ends with `_private` (case-insensitive, ignoring macOS's `/private/tmp` and `/private/var` system prefixes), or
-- A configured `directories` key contains `private` without `public` (such as `outputs_private_tables: results/held`).
+- Inside the project, a folder below the root has `private`, `confidential`, or `sensitive` in its name (case-insensitive, such as `inputs/private_raw` or `inputs/Confidential`), as the catalog and `git_security_audit()` read it,
+- Outside the project, a directory segment equals `private` or ends with `_private` (case-insensitive, ignoring macOS's `/private/tmp` and `/private/var` system prefixes),
+- A configured `directories` key contains `private` without `public` (such as `outputs_private_tables: results/held`), or
+- The data catalog marks the file `private: true`.
 
 Two additional checks trigger the same confirmation prompt:
 
@@ -488,7 +490,9 @@ fw.publish(table, to="lab", slug="study-table", title="Study table")
 fw.publish(model, to="pages", slug="adjusted-model")
 ```
 
-Folder, GitHub, and named S3 destinations write self-contained portable bundles (`artifact.json` with byte sizes and SHA-256 checksums, offline `index.html`, original export, CSV for tables, and `representation.json`), retaining versions under `<slug>/v/<number>/` alongside a site index. Destination credentials must use `env("...")` references rather than literal secrets.
+Folder, GitHub, and named S3 destinations write self-contained portable bundles (`artifact.json` with byte sizes and SHA-256 checksums, offline `index.html`, original export, CSV for tables, and `representation.json`), retaining versions under `<slug>/v/<number>/` alongside a site index. A republish removes only the files the previous publish listed. A `<slug>/` folder Framework did not publish, or an `index.html` or `index.json` it did not write, stops the publish. Destination credentials must use `env("...")` references rather than literal secrets.
+
+A published folder never includes `.git/`, `.env`, or `.env.*`, at any depth.
 
 Static destinations reject `password`, `collection`, and `"unlisted"` visibility. Private S3 destinations require `visibility: private` (verified against bucket policy before upload), and linked projects record publication metadata (excluding artifact contents and local paths) on Framework Cloud after delivery.
 

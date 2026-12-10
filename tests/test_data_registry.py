@@ -209,6 +209,27 @@ def test_pull_lists_changes_then_adds_and_keeps_edits(
     assert "Data registry is up to date with Framework Cloud (revision rev-1)." in caplog.text
 
 
+@pytest.mark.parametrize(
+    ("bad", "message"),
+    [
+        (entry("inputs.raw.cfg", ".git/config"), "path '.git/config' must be relative"),
+        (entry("inputs.raw.up", "../outside.csv"), "stay inside the project"),
+        (entry("inputs.raw.odd", "x.csv", type="exe"), "type must be one of"),
+        ({**entry("x", "x.csv"), "name": None}, "a data entry without a name"),
+    ],
+)
+def test_pull_refuses_an_invalid_registry(
+    cloud: Cloud, project: Path, bad: dict[str, Any], message: str
+) -> None:
+    cloud.entries.append(bad)
+    before = (project / "settings.yml").read_text()
+    with pytest.raises(FrameworkError, match=message) as raised:
+        fw.pull_data_registry(confirm=True)
+    assert "Nothing changed." in str(raised.value)
+    assert (project / "settings.yml").read_text() == before
+    assert not (project / ".framework/data.lock.json").exists()
+
+
 def test_pull_writes_a_split_data_file(cloud: Cloud, project: Path) -> None:
     (project / "settings").mkdir()
     (project / "settings.yml").write_text(

@@ -61,6 +61,12 @@ def kebab_case(name: str) -> str:
 
 
 def _write(root: Path, relative: str, content: str) -> None:
+    from framework.spec.check import is_safe_path
+
+    if not is_safe_path(relative):
+        raise FrameworkError(
+            f"Refusing to write '{relative}': paths stay inside the project and out of .git."
+        )
     target = root / relative
     target.parent.mkdir(parents=True, exist_ok=True)
     target.write_text(content, encoding="utf-8")
@@ -436,6 +442,10 @@ def _record(root: Path, spec: Mapping[str, Any]) -> None:
     _write(root, ".framework/spec.json", json.dumps(record, indent=2, ensure_ascii=False) + "\n")
 
 
+# Config in the folder's .git can't run a command (fsmonitor) or a hook
+_SAFE_GIT = ("-c", "core.fsmonitor=", "-c", "core.hooksPath=/dev/null")
+
+
 def _git_init(root: Path) -> None:
     if shutil.which("git") is None:
         inform("  Git not found - skipping repository initialization")
@@ -443,7 +453,7 @@ def _git_init(root: Path) -> None:
 
     def git(*args: str) -> subprocess.CompletedProcess[str]:
         return subprocess.run(
-            ["git", "-C", str(root), *args],
+            ["git", "-C", str(root), *_SAFE_GIT, *args],
             capture_output=True,
             encoding="utf-8",
             errors="replace",
@@ -1331,11 +1341,11 @@ def project_add_directory(project_path: str | Path, key: str, label: str, path: 
     Returns:
         The created folder.
     """
-    from framework.spec.check import is_safe_path
+    from framework.spec.check import UNSAFE_PATH, is_safe_path
 
     root = Path(project_path).expanduser()
     if not is_safe_path(path):
-        raise FrameworkError(f"Path must be relative and stay inside the project: {path}")
+        raise FrameworkError(f"Path '{path}' {UNSAFE_PATH}")
     settings_file = next(
         (root / name for name in ("settings.yml", "config.yml") if (root / name).is_file()), None
     )

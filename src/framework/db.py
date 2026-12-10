@@ -26,6 +26,8 @@ from pathlib import Path
 from framework.project import find_settings_file
 
 DB_NAME = "framework.db"
+# Parallel workers share framework.db: wait up to 30 s for another writer, as R does
+BUSY_TIMEOUT = 30.0
 
 
 def _schema_statements() -> dict[str, str]:
@@ -53,7 +55,7 @@ def db_path(root: str | Path | None = None) -> Path:
 def ensure_db(root: str | Path | None = None) -> Path:
     """Create framework.db, or add any tables it is missing. Returns its path."""
     path = db_path(root)
-    connection = sqlite3.connect(path)
+    connection = sqlite3.connect(path, timeout=BUSY_TIMEOUT)
     try:
         existing = {
             row[0]
@@ -69,14 +71,32 @@ def ensure_db(root: str | Path | None = None) -> Path:
 
 
 @contextmanager
-def connect(root: str | Path | None = None) -> Iterator[sqlite3.Connection]:
-    """A connection to framework.db that commits on success and always closes."""
+def connect(root: str | Path | None = None, *, write: bool = False) -> Iterator[sqlite3.Connection]:
+    """A connection to framework.db that commits on success and always closes.
+
+    With ``write``, the block is one ``BEGIN IMMEDIATE`` transaction: it takes the write
+    lock first, so a row check and the insert that follows can't interleave with another
+    process. Either way, a locked database is waited on for up to 30 seconds.
+    """
     path = ensure_db(root)
-    connection = sqlite3.connect(path)
+    connection = (
+        sqlite3.connect(path, timeout=BUSY_TIMEOUT, isolation_level=None)
+        if write
+        else sqlite3.connect(path, timeout=BUSY_TIMEOUT)
+    )
     connection.row_factory = sqlite3.Row
     try:
-        with connection:
-            yield connection
+        if write:
+            connection.execute("BEGIN IMMEDIATE")
+            try:
+                yield connection
+            except BaseException:
+                connection.execute("ROLLBACK")
+                raise
+            connection.execute("COMMIT")
+        else:
+            with connection:
+                yield connection
     finally:
         connection.close()
 
@@ -174,7 +194,7 @@ def set_data_record(
 ) -> None:
     """Insert or update a ``data`` row, as R's ``.set_data()`` does."""
     now = timestamp()
-    with connect(root) as connection:
+    with connect(root, write=True) as connection:
         exists = connection.execute("SELECT 1 FROM data WHERE name = ?", (name,)).fetchone()
         if exists:
             connection.execute(
@@ -202,7 +222,7 @@ def locked_data_records(root: str | Path | None = None) -> list[tuple[str, str]]
 def update_data_hash(name: str, hash: str, root: str | Path | None = None) -> None:
     """Record a new hash for a data file, as R's ``.update_data_with_hash()`` does."""
     now = timestamp()
-    with connect(root) as connection:
+    with connect(root, write=True) as connection:
         exists = connection.execute("SELECT 1 FROM data WHERE name = ?", (name,)).fetchone()
         if exists:
             connection.execute(
@@ -228,7 +248,7 @@ def get_meta(key: str, root: str | Path | None = None) -> str | None:
 
 def set_meta(key: str, value: str, root: str | Path | None = None) -> None:
     now = timestamp()
-    with connect(root) as connection:
+    with connect(root, write=True) as connection:
         exists = connection.execute("SELECT 1 FROM meta WHERE key = ?", (key,)).fetchone()
         if exists:
             connection.execute(

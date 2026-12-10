@@ -632,3 +632,123 @@ def test_dir_slug_keeps_the_folder_part(
     assert fw.publish_dir(folder, dest="figures/Meeting_1", pattern="png") == [
         "https://files.example.org/r/figures-meeting-1/"
     ]
+
+
+def test_cloud_publish_renders_a_notebook_once(
+    project: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The bundle is built only for bundle destinations, so the cloud renders once."""
+    import subprocess
+
+    import httpx
+
+    from framework import _pages, cloud
+
+    renders: list[list[str]] = []
+
+    def render(command: list[str], **kwargs: Any) -> Any:
+        renders.append(command)
+        out = Path(command[command.index("--output-dir") + 1])
+        out.mkdir(parents=True, exist_ok=True)
+        (out / f"{Path(command[2]).stem}.html").write_text("<p>rendered</p>", encoding="utf-8")
+        return subprocess.CompletedProcess(command, 0, "", "")
+
+    for module in (cloud, _pages):
+        monkeypatch.setattr(module.shutil, "which", lambda name: "/usr/bin/quarto")
+    monkeypatch.setattr(subprocess, "run", render)
+    (project / ".env").write_text(
+        "FW_PROJECT_TOKEN=fwp_project0123\nFW_CLOUD_URL=https://cloud.example.edu\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(
+        cloud,
+        "_transport",
+        httpx.MockTransport(
+            lambda r: httpx.Response(
+                201, json={"url": "https://cloud.example.edu/d/r", "version": 1}
+            )
+        ),
+    )
+    notebook = project / "report.qmd"
+    notebook.write_text("---\ntitle: R\n---\n", encoding="utf-8")
+    assert fw.publish(notebook) == "https://cloud.example.edu/d/r"
+    assert len(renders) == 1
+
+
+def test_bucket_publish_of_a_notebook_source_needs_no_quarto(
+    project: Path, s3: FakeS3, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from framework import _pages
+
+    monkeypatch.setattr(_pages.shutil, "which", lambda name: None)
+    notebook = project / "report.qmd"
+    notebook.write_text("---\ntitle: R\n---\n", encoding="utf-8")
+    assert fw.publish(notebook).endswith("project-x/report.qmd")
+    assert s3.uploads["project-x/report.qmd"]["body"] == notebook.read_bytes()
+
+
+def test_names_without_ascii_letters_publish(
+    project: Path, s3: FakeS3, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    table = project / "图表.csv"
+    table.write_text("a\n1\n", encoding="utf-8")
+    assert fw.publish(table).endswith(".csv")
+    site = project / "site"
+    (project / "settings.yml").write_text(
+        "default:\n  publish:\n    destinations:\n"
+        f"      lab: {{driver: folder, path: '{site.as_posix()}'}}\n",
+        encoding="utf-8",
+    )
+    fw.publish(table, to="lab")
+    folders = [p.name for p in site.iterdir() if p.is_dir()]
+    assert len(folders) == 1 and folders[0].isascii()
+
+
+def test_artifact_slugs_from_non_ascii_names() -> None:
+    from framework.publish_bundle import artifact_slug
+
+    # A name R's rule keeps gets R's slug; one it empties is transliterated or hashed
+    assert artifact_slug("Café Résumé") == "caf-r-sum"
+    assert artifact_slug("éé") == "ee"
+    chinese = artifact_slug("图表")
+    assert chinese.isascii() and chinese == artifact_slug("图表") != artifact_slug("数据")
+    with pytest.raises(fw.FrameworkError, match="letter or number"):
+        artifact_slug("---")
+
+
+def _site_with_secrets(folder: Path, index: bool) -> Path:
+    for relative in (".env", "sub/.env.local", ".git/config", "sub/.GIT/HEAD", "a.png"):
+        (folder / relative).parent.mkdir(parents=True, exist_ok=True)
+        (folder / relative).write_text("x\n", encoding="utf-8")
+    if index:
+        (folder / "index.html").write_text("<p>site</p>", encoding="utf-8")
+    return folder
+
+
+def _leaked(names: list[str]) -> list[str]:
+    return [n for n in names if ".env" in n or ".git" in n.lower()]
+
+
+@pytest.mark.parametrize("index", [True, False])
+def test_folder_publishes_leave_out_env_and_git(project: Path, s3: FakeS3, index: bool) -> None:
+    from framework.publish_bundle import build_bundle
+
+    site = _site_with_secrets(project / "outputs/public/site", index)
+    fw.publish(site, dest="site")
+    assert s3.uploads and not _leaked(list(s3.uploads))
+    bundle = project / "bundle"
+    build_bundle(site, bundle)
+    files = [p.relative_to(bundle).as_posix() for p in bundle.rglob("*")]
+    assert "a.png" in files and not _leaked(files)
+
+
+def test_cloud_folder_archives_leave_out_env_and_git(tmp_path: Path) -> None:
+    import zipfile
+
+    from framework.cloud import _zip
+
+    site = _site_with_secrets(tmp_path / "site", True)
+    archive = tmp_path / "bundle.zip"
+    _zip(site, archive)
+    names = zipfile.ZipFile(archive).namelist()
+    assert "index.html" in names and not _leaked(names)

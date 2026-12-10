@@ -18,6 +18,22 @@ def has_private_segment(path: str | Path) -> bool:
     return bool(PRIVATE_SEGMENT.search(Path(path).as_posix()))
 
 
+def never_published_name(name: str) -> bool:
+    """A file or folder name a folder publish leaves out: ``.git``, ``.env``, and
+    ``.env.*``, which hold repository config and secrets."""
+    return name.lower() == ".git" or name == ".env" or name.startswith(".env.")
+
+
+def never_published(relative: str | Path) -> bool:
+    """Whether a path inside a published folder is left out (``never_published_name()``)."""
+    return any(never_published_name(part) for part in Path(relative).parts)
+
+
+def ignore_unpublished(folder: str, names: list[str]) -> list[str]:
+    """``shutil.copytree(ignore=...)`` for ``never_published_name()``."""
+    return [name for name in names if never_published_name(name)]
+
+
 def relative_to_root(path: Path, root: Path) -> str:
     """``path`` relative to the project root when it is inside it, else absolute."""
     resolved = path.resolve()

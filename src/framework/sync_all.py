@@ -369,7 +369,16 @@ def _packages_pull_plan(
             "packages": {"added": [], "changed": [], "differ_kept": [], "kept_local": []},
             "apply": settle,
         }
-    cloud = {_key(p["name"]): p for p in setup.get("packages") or [] if isinstance(p, dict)}
+    from framework.spec.check import _PACKAGE
+
+    rows = [p for p in setup.get("packages") or [] if isinstance(p, dict)]
+    for row in rows:
+        # A name such as --index-url=... would reach uv or pip as an option
+        if not isinstance(row.get("name"), str) or not _PACKAGE.match(row["name"]):
+            raise FrameworkError(
+                f"Cloud's package list has an invalid package name '{row.get('name')}'."
+            )
+    cloud = {_key(p["name"]): p for p in rows}
     local, _ = _local(root, cloud)
     added = [cloud[k] for k in cloud if k not in local]
     differ = [(local[k], cloud[k]) for k in cloud if k in local and not _same(local[k], cloud[k])]

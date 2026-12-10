@@ -93,7 +93,10 @@ def _stage(source: Path, stage: Path, self_contained: bool) -> None:
             raise FrameworkError(
                 f"A folder published to GitHub Pages needs an index.html at its top: {source}"
             )
-        shutil.copytree(source, stage, dirs_exist_ok=True)
+        from framework._paths import ignore_unpublished
+
+        # Repository config and .env secrets never go out with a folder
+        shutil.copytree(source, stage, dirs_exist_ok=True, ignore=ignore_unpublished)
         return
     if suffix in (".html", ".htm"):
         shutil.copy2(source, stage / source.name)

@@ -23,6 +23,7 @@ from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
+import numpy as np
 import pandas as pd
 
 from framework.errors import FrameworkError
@@ -218,7 +219,9 @@ def _apply_type(frame: pd.DataFrame, name: str, kind: str | None) -> None:
         return
     column = frame[name]
     if kind == "str":
-        frame[name] = column.map(_text_value, na_action="ignore").astype("str")
+        text = column.map(_text_value, na_action="ignore")
+        # pandas 2 turns a missing value into "nan" with astype("str")
+        frame[name] = text.astype("str").where(text.notna(), np.nan)
     elif kind == "Int64":
         numbers = pd.to_numeric(column, errors="coerce")
         frame[name] = numbers.where(numbers.isna() | (numbers % 1 == 0)).astype("Int64")

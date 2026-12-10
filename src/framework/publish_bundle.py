@@ -8,6 +8,7 @@ import json
 import re
 import shutil
 import tempfile
+import unicodedata
 import warnings
 from contextlib import nullcontext
 from dataclasses import dataclass
@@ -60,8 +61,22 @@ def doc_title(path: str | Path) -> str | None:
 
 
 def artifact_slug(value: str) -> str:
-    """Lowercase a name and replace each non-alphanumeric run with a hyphen."""
-    result = re.sub(r"[^a-z0-9]+", "-", value.lower()).strip("-")
+    """Lowercase a name and replace each non-alphanumeric run with a hyphen.
+
+    A name with no ASCII letter or digit (``图表``, ``éé``) is transliterated, or else
+    named ``artifact-`` and a short hash of the name, so it still has a stable slug.
+    """
+
+    def ascii_slug(text: str) -> str:
+        return re.sub(r"[^a-z0-9]+", "-", text.lower()).strip("-")
+
+    result = ascii_slug(value)
+    if not result:
+        result = ascii_slug(
+            unicodedata.normalize("NFKD", value).encode("ascii", "ignore").decode("ascii")
+        )
+    if not result and any(character.isalnum() for character in value):
+        result = "artifact-" + hashlib.sha256(value.encode("utf-8")).hexdigest()[:8]
     if not result:
         raise FrameworkError("An artifact name needs a letter or number.")
     return result
@@ -202,6 +217,7 @@ def build_bundle(
     """Build a self-contained folder with checksums and an offline reader."""
     from framework import __version__, _artifacts
     from framework._pages import _stage
+    from framework._paths import ignore_unpublished, never_published
     from framework.storage import _artifact_file
 
     target.mkdir(parents=True, exist_ok=True)
@@ -212,11 +228,16 @@ def build_bundle(
         if not path.exists():
             raise FrameworkError(f"Source not found: {path}")
         name = path.name if path.is_dir() else path.stem
-        if path.is_symlink() or (path.is_dir() and any(p.is_symlink() for p in path.rglob("*"))):
+        if path.is_symlink() or (
+            path.is_dir()
+            and any(
+                p.is_symlink() and not never_published(p.relative_to(path)) for p in path.rglob("*")
+            )
+        ):
             raise FrameworkError("Publish bundles cannot contain symbolic links.")
         if path.is_dir() or path.suffix.lower() in (".html", ".htm", ".qmd", ".ipynb"):
             if path.is_dir() and not (path / "index.html").is_file():
-                shutil.copytree(path, target, dirs_exist_ok=True)
+                shutil.copytree(path, target, dirs_exist_ok=True, ignore=ignore_unpublished)
                 links = "".join(
                     f'<li><a href="{quote(p.relative_to(target).as_posix())}">'
                     f"{html.escape(p.relative_to(target).as_posix())}</a></li>"
@@ -309,6 +330,56 @@ def build_bundle(
     return manifest
 
 
+def describe(
+    source: Any,
+    *,
+    slug: str | None = None,
+    title: str | None = None,
+    description: str | None = None,
+    kind: str | None = None,
+) -> dict[str, Any]:
+    """The manifest fields a delivery records (slug, title, kind, description, source,
+    created_at), without building a bundle. A file is not rendered or copied; an
+    in-memory object is built into a temporary bundle, which needs no Quarto."""
+    if not isinstance(source, (str, Path)):
+        with tempfile.TemporaryDirectory(prefix="fw_describe_") as temp:
+            return build_bundle(
+                source,
+                Path(temp) / "bundle",
+                slug=slug,
+                title=title,
+                description=description,
+                kind=kind,
+            )
+    path = Path(source)
+    name = path.name if path.is_dir() else path.stem
+    suffix = path.suffix.lower()
+    if kind is None:
+        if path.is_dir() or suffix in (".html", ".htm", ".qmd", ".ipynb"):
+            kind = "html"
+        elif suffix == ".json":
+            try:
+                from framework import _artifacts
+
+                document = json.loads(path.read_text(encoding="utf-8"))
+                if isinstance(document, dict) and document.get("schema") == _artifacts.SCHEMA:
+                    kind = document.get("kind")
+            except (OSError, ValueError, UnicodeError):
+                pass
+        if kind is None:
+            images = (".png", ".jpg", ".jpeg", ".svg", ".gif", ".webp")
+            kind = "image" if suffix in images else "file"
+    return {
+        "schema": "framework.bundle/v1",
+        "slug": artifact_slug(slug or name),
+        "title": title or doc_title(path) or name,
+        "description": description,
+        "kind": kind,
+        "source": {"language": "python"},
+        "created_at": datetime.now(UTC).isoformat(timespec="seconds").replace("+00:00", "Z"),
+    }
+
+
 def folder_path(path: str | Path) -> Path:
     """A folder destination's path: ``~`` is the home folder, and a relative path starts
     at the project root, wherever Python runs (a notebook renders from ``notebooks/``).
@@ -320,40 +391,117 @@ def folder_path(path: str | Path) -> Path:
     return in_root(path, found.parent if found is not None else Path.cwd())
 
 
+_SITE_INDEX_HEAD = (
+    '<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" '
+    'content="width=device-width,initial-scale=1"><title>Artifacts</title>'
+)
+
+
+def _bundle_manifest(folder: Path) -> dict[str, Any] | None:
+    """The folder's artifact.json when it is a Framework bundle manifest."""
+    try:
+        document = json.loads((folder / "artifact.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if isinstance(document, dict) and document.get("schema") == "framework.bundle/v1":
+        return document
+    return None
+
+
+def _own_site_index(site: Path) -> bool:
+    """Whether the folder's index.html and index.json are absent or written by fw."""
+    page = site / "index.html"
+    listing = site / "index.json"
+    if page.exists():
+        try:
+            if not page.read_text(encoding="utf-8").startswith(_SITE_INDEX_HEAD):
+                return False
+        except (OSError, UnicodeError):
+            return False
+    if listing.exists():
+        try:
+            entries = json.loads(listing.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return False
+        if not isinstance(entries, list) or not all(
+            isinstance(e, dict) and set(e) == {"slug", "title", "kind", "description"}
+            for e in entries
+        ):
+            return False
+    return True
+
+
 def folder_deliver(bundle: Path, site: Path, base_url: str | None = None) -> dict[str, Any]:
-    """Keep immutable snapshots and rebuild a relative-link site index."""
+    """Keep immutable snapshots and rebuild a relative-link site index.
+
+    Only a folder fw published is replaced, and only the files its previous
+    manifest lists. The site index is rewritten only when fw wrote it.
+    """
     manifest = json.loads((bundle / "artifact.json").read_text(encoding="utf-8"))
-    site.mkdir(parents=True, exist_ok=True)
     target = site / manifest["slug"]
-    if target.is_symlink() or (target / "v").is_symlink():
+    if site.is_symlink() or target.is_symlink() or (target / "v").is_symlink():
         raise FrameworkError("The publishing destination cannot be a symbolic link.")
     if (bundle / "v").exists():
         raise FrameworkError("The bundle folder name v is reserved for version archives.")
+    if not _own_site_index(site):
+        raise FrameworkError(
+            f"{site} has an index.html or index.json Framework did not write. "
+            "Publish to another folder."
+        )
+    previous = _bundle_manifest(target) if target.is_dir() else None
+    # An empty folder, or only fw's version archives (an interrupted publish), is fine
+    if (
+        target.exists()
+        and previous is None
+        and (not target.is_dir() or any(p.name != "v" for p in target.iterdir()))
+    ):
+        raise FrameworkError(
+            f"{target} was not published by Framework. Publish with another slug or folder."
+        )
+    site.mkdir(parents=True, exist_ok=True)
     versions = target / "v"
     versions.mkdir(parents=True, exist_ok=True)
     version = max((int(p.name) for p in versions.iterdir() if p.name.isdigit()), default=0) + 1
     archive = versions / str(version)
     shutil.copytree(bundle, archive)
-    for item in target.iterdir():
-        if item.name != "v":
-            shutil.rmtree(item) if item.is_dir() else item.unlink()
+    root = target.resolve()
+    old_files = [entry.get("path") for entry in (previous or {}).get("files") or []]
+    for relative in [*old_files, "artifact.json"]:
+        if not isinstance(relative, str):
+            continue
+        old = (target / relative).resolve()
+        if (
+            not old.is_relative_to(root)
+            or old == root
+            or old.is_relative_to(root / "v")
+            or not old.is_file()
+        ):
+            continue
+        old.unlink()
+        for folder in old.parents:
+            if folder == root or any(folder.iterdir()):
+                break
+            folder.rmdir()
     for item in bundle.iterdir():
         if item.is_dir():
-            shutil.copytree(item, target / item.name)
+            shutil.copytree(item, target / item.name, dirs_exist_ok=True)
         else:
             shutil.copy2(item, target / item.name)
     entries = []
     for file in sorted(site.glob("*/artifact.json")):
-        entry = json.loads(file.read_text(encoding="utf-8"))
-        entries.append({key: entry.get(key) for key in ("slug", "title", "kind", "description")})
+        entry = _bundle_manifest(file.parent)
+        if entry is not None:
+            entries.append(
+                {key: entry.get(key) for key in ("slug", "title", "kind", "description")}
+            )
     (site / "index.json").write_text(_json(entries), encoding="utf-8")
     rows = "".join(
-        f'<li><a href="{quote(e["slug"])}/">{html.escape(e["title"])}</a></li>' for e in entries
+        f'<li><a href="{quote(str(e["slug"]))}/">{html.escape(str(e["title"]))}</a></li>'
+        for e in entries
     )
     (site / "index.html").write_text(
-        '<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" '
-        'content="width=device-width,initial-scale=1"><title>Artifacts</title>'
-        "<style>body{font:16px system-ui;max-width:60rem;margin:3rem auto;padding:0 1rem}"
+        _SITE_INDEX_HEAD
+        + "<style>body{font:16px system-ui;max-width:60rem;margin:3rem auto;padding:0 1rem}"
         "li{margin:1rem 0}</style><h1>Artifacts</h1><ul>" + rows + "</ul></html>",
         encoding="utf-8",
     )
@@ -464,12 +612,12 @@ def track_external(
             {key: receipt.get(key) for key in ("driver", "url", "version", "version_url")}
         )
         payload.update(
-            size_bytes=receipt.get(
-                "size_bytes", sum(p.stat().st_size for p in bundle.rglob("*") if p.is_file())
-            ),
-            sha256=receipt.get(
-                "sha256", hashlib.sha256((bundle / "artifact.json").read_bytes()).hexdigest()
-            ),
+            size_bytes=receipt["size_bytes"]
+            if "size_bytes" in receipt
+            else sum(p.stat().st_size for p in bundle.rglob("*") if p.is_file()),
+            sha256=receipt["sha256"]
+            if "sha256" in receipt
+            else hashlib.sha256((bundle / "artifact.json").read_bytes()).hexdigest(),
             published_at=manifest["created_at"],
             visibility=visibility or "public",
         )

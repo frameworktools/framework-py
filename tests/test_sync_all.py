@@ -301,6 +301,17 @@ def test_pull_applies_what_it_can_and_names_the_rest(cloud: Cloud, project: Path
     assert not (project / ".framework/data.lock.json").exists()
 
 
+def test_pull_refuses_package_names_that_read_as_options(cloud: Cloud, project: Path) -> None:
+    """A name from Cloud starting with - would reach uv or pip as an option."""
+    cloud.packages = [row("polars"), row("--index-url=https://example.org/simple")]
+    result = fw.pull_all(dry_run=True)
+    assert list(result["failed"]) == ["packages"]
+    assert "invalid package name '--index-url=https://example.org/simple'" in result["message"]
+    with pytest.raises(CloudError):
+        fw.pull_all(confirm=True)
+    assert cloud.runs == []  # type: ignore[attr-defined]
+
+
 def test_pull_offline_and_missing_endpoint_change_nothing(cloud: Cloud, project: Path) -> None:
     cloud.missing = True
     with pytest.raises(CloudError, match="no setup endpoint yet"):

@@ -83,3 +83,38 @@ def test_parse_timestamp_local_string_and_empty() -> None:
     assert db.parse_timestamp(None) is None
     assert db.parse_timestamp("") is None
     assert db.parse_timestamp("not a date") is None
+
+
+def test_connections_wait_thirty_seconds_for_the_lock(project: Path) -> None:
+    with db.connect() as connection:
+        assert connection.execute("PRAGMA busy_timeout").fetchone()[0] == 30000
+
+
+def test_concurrent_writers_never_collide(project: Path) -> None:
+    """Writers that check for a row, then insert it, hold the write lock throughout,
+    so a second writer can't insert the same name in between."""
+    import threading
+
+    errors: list[BaseException] = []
+    start = threading.Barrier(8)
+
+    def write(worker: int) -> None:
+        start.wait()
+        for k in range(40):
+            try:
+                db.set_data_record(
+                    f"n{k}", path="p", type="csv", delimiter=None, locked=False, hash="h"
+                )
+                db.update_data_hash(f"h{k}", f"{worker}", root=project)
+                db.set_meta(f"m{k}", str(worker))
+            except BaseException as error:
+                errors.append(error)
+
+    threads = [threading.Thread(target=write, args=(i,)) for i in range(8)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    assert errors == []
+    with db.connect() as connection:
+        assert connection.execute("SELECT count(*) FROM data").fetchone()[0] == 80

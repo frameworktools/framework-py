@@ -451,6 +451,39 @@ def test_history_flags_inputs_folders_identifiers_and_renames(repo: Path) -> Non
     assert "renamed" in set(history["action"])
 
 
+def test_history_finds_non_ascii_paths(repo: Path) -> None:
+    (repo / ".gitignore").write_text(".env\n", encoding="utf-8")
+    git(repo, "add", "-f", "inputs/private/raw/people.csv")
+    (repo / "inputs/private/raw/données.csv").write_text("id\n1\n", encoding="utf-8")
+    git(repo, "add", "-f", "inputs/private/raw/données.csv", ".gitignore")
+    git(repo, "commit", "-qm", "data")
+    history = fw.git_security_audit(verbose=False).findings["git_history"]
+    assert "inputs/private/raw/données.csv" in set(history["file"])
+
+
+def test_history_of_a_project_inside_a_larger_repository(tmp_path: Path, repo: Path) -> None:
+    """Paths are the project's, and other folders of the repository aren't reported."""
+    outer = tmp_path / "outer"
+    project = outer / "study"
+    shutil.move(str(repo), project)
+    shutil.rmtree(project / ".git")
+    (project / "settings.yml").write_text(
+        "default:\n  directories:\n    inputs_private_raw: data/restricted\n", encoding="utf-8"
+    )
+    (project / "data/restricted").mkdir(parents=True)
+    (project / "data/restricted/ids.csv").write_text("id\n1\n", encoding="utf-8")
+    (outer / "other/inputs").mkdir(parents=True)
+    (outer / "other/inputs/theirs.csv").write_text("x\n1\n", encoding="utf-8")
+    git(outer, "init", "-q")
+    git(outer, "add", "-f", ".")
+    git(outer, "commit", "-qm", "init")
+    os.chdir(project)
+    history = fw.git_security_audit(verbose=False).findings["git_history"]
+    reasons = dict(zip(history["file"], history["reason"], strict=False))
+    assert reasons.get("data/restricted/ids.csv") == "private folder"
+    assert not [name for name in reasons if "theirs" in name]
+
+
 def test_orphans_skip_known_folders_json_and_hidden_folders(
     repo: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:

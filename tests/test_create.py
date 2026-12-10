@@ -81,8 +81,16 @@ def test_author_argument_overrides_non_empty_fields() -> None:
 @pytest.mark.parametrize(
     ("layer", "message"),
     [
-        ({"directories": {"x": "../outside"}}, "must be relative and stay inside"),
+        ({"directories": {"x": "../outside"}}, "must be relative, stay inside"),
         ({"files": {"/etc/passwd": {"content": "x"}}}, "must be relative"),
+        ({"files": {".git/config": {"content": "x"}}}, "stay out of .git"),
+        ({"files": {"sub/.GIT/hooks/pre-commit": {"content": "x"}}}, "stay out of .git"),
+        ({"files": {".git./config": {"content": "x"}}}, "stay out of .git"),
+        ({"files": {".git. ./hooks/post-checkout": {"content": "x"}}}, "stay out of .git"),
+        ({"directories": {"x": ".git/hooks"}}, "stay out of .git"),
+        ({"render_dirs": {"x": "out/.gIt"}}, "stay out of .git"),
+        ({"extra_directories": {"x": {"path": ".Git"}}}, "stay out of .git"),
+        ({"data": {"raw": {"path": ".git/config"}}}, "stay out of .git"),
         ({"env": {"DB_PASSWORD": "hunter2"}}, "secrets must not be stored"),
         ({"env": {"S3_ACCESS_KEY": "AKIA123"}}, "secrets must not be stored"),
         ({"data_hooks": {"inputs_private_raw": "fetch.R::fetch"}}, "file.py::function"),
@@ -124,6 +132,40 @@ def test_resolved_specs_match_the_shared_schema() -> None:
         spec = fw.spec_resolve(envelope["layers"], envelope["name"]).spec
         spec["source"] = {"origin": "python"}
         jsonschema.validate(spec, schema)
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "inputs/raw",
+        ".gitignore",
+        ".github/workflows/ci.yml",
+        ".gitx/config",
+        "a.git/b",
+        ".git",
+        ".GIT/config",
+        "sub/.Git/hooks/pre-commit",
+        ".git./config",
+        ".git ../x",
+        ".git. /config",
+        "../outside",
+        "/etc/passwd",
+        "a\\b",
+    ],
+)
+def test_safe_paths_match_the_shared_schema(path: str) -> None:
+    """is_safe_path() and the schema's path pattern agree, .git rule included. (Like R,
+    is_safe_path() also refuses C:/ and ~/ paths, which the schema allows.)"""
+    import re
+    from importlib import resources
+
+    from framework.spec.check import is_safe_path
+
+    schema = json.loads(
+        resources.files("framework").joinpath("_assets/schema/spec.v1.json").read_text("utf-8")
+    )
+    pattern = schema["properties"]["files"]["propertyNames"]["pattern"]
+    assert is_safe_path(path) == bool(re.search(pattern, path))
 
 
 # project_create -------------------------------------------------------------------
@@ -234,6 +276,23 @@ def test_git_commit_never_includes_env(tmp_path: Path) -> None:
     ).stdout.split()
     assert ".env" not in tracked
     assert "settings.yml" in tracked
+
+
+@pytest.mark.skipif(shutil.which("git") is None, reason="git is not installed")
+def test_git_init_ignores_repository_config_commands(tmp_path: Path) -> None:
+    """A .git/config already in the folder can't run commands through git init or add."""
+    from framework.create import _git_init
+
+    root = tmp_path / "p"
+    (root / ".git").mkdir(parents=True)
+    marker = tmp_path / "ran"
+    (root / ".git" / "config").write_text(
+        f'[core]\n\tfsmonitor = "touch {marker}; false"\n', encoding="utf-8"
+    )
+    (root / "settings.yml").write_text("default:\n  project_name: P\n", encoding="utf-8")
+    os.environ["GIT_CONFIG_GLOBAL"] = str(tmp_path / "gitconfig")
+    _git_init(root)
+    assert not marker.exists()
 
 
 def test_secrets_backstop(tmp_path: Path) -> None:

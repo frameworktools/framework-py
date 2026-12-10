@@ -61,24 +61,67 @@ def private_directories(root: Path | None = None) -> list[Path]:
     ]
 
 
-def is_private_path(path: Path, private_dirs: Sequence[Path] | None = None) -> bool:
+def private_catalog_paths(root: Path | None = None) -> list[Path]:
+    """The files the catalog marks ``private: true``, resolved."""
+    from framework.catalog import _lookup, catalog_names
+    from framework.project import find_settings_file
+    from framework.settings import settings_read
+
+    found = find_settings_file(root)
+    if found is None:
+        return []
+    try:
+        data = settings_read(found).get("data")
+    except FrameworkError:
+        return []
+    paths = []
+    for name in catalog_names(data):
+        entry = _lookup(name, data)
+        if (
+            isinstance(entry, dict)
+            and entry.get("private") is True
+            and isinstance(entry.get("path"), str)
+            and entry["path"]
+        ):
+            paths.append(in_root(entry["path"], found.parent).resolve())
+    return paths
+
+
+def _project_root() -> Path | None:
+    from framework.project import find_settings_file
+
+    found = find_settings_file()
+    return found.parent.resolve() if found is not None else None
+
+
+def is_private_path(
+    path: Path, private_dirs: Sequence[Path] | None = None, root: Path | None = None
+) -> bool:
     """Whether ``path`` is in a private folder.
 
-    A path is private when one of its folders (not the file name) is named ``private`` or
-    ends in ``_private``, in any letter case, or when it is under a folder the settings
-    mark private (``private_directories()``). macOS's ``/private/`` system prefix does not
-    count. A folder's own name counts when ``path`` is a folder.
+    Inside the project, a folder below the root whose name contains private,
+    confidential, or sensitive counts (``has_private_segment()``), as the catalog and
+    the audit read it. Elsewhere, one of its folders must be named ``private`` or end in
+    ``_private``, in any letter case. A folder the settings mark private
+    (``private_directories()``) always counts. macOS's ``/private/`` system prefix does
+    not. A folder's own name counts when ``path`` is a folder. File names never count.
     """
+    from framework._paths import has_private_segment
+
     resolved = path.expanduser().resolve()
+    dirs = private_directories() if private_dirs is None else private_dirs
+    if any(resolved == folder or folder in resolved.parents for folder in dirs):
+        return True
+    root = root if root is not None else _project_root()
+    folder = resolved if resolved.is_dir() else resolved.parent
+    if root is not None and folder.is_relative_to(root):
+        return has_private_segment(folder.relative_to(root))
     full = resolved.as_posix()
     if full.startswith(_SYSTEM_PREFIX):
         full = full[len(_SYSTEM_PREFIX) - 1 :]
     parts = full.split("/")
     folders = parts if resolved.is_dir() else parts[:-1]
-    if any(is_private_folder_name(part) for part in folders):
-        return True
-    dirs = private_directories() if private_dirs is None else private_dirs
-    return any(resolved == folder or folder in resolved.parents for folder in dirs)
+    return any(is_private_folder_name(part) for part in folders)
 
 
 def is_private_data(path: Path, root: Path | None) -> bool:
@@ -166,7 +209,11 @@ def confirm_private_upload(
     if include_private:
         return
     dirs = private_directories()
-    flagged = [p for p in paths if is_private_path(p, dirs)]
+    root = _project_root()
+    marked = set(private_catalog_paths())
+    flagged = [
+        p for p in paths if is_private_path(p, dirs, root) or p.expanduser().resolve() in marked
+    ]
     if not flagged and not reasons:
         return
     if flagged:

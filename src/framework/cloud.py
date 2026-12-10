@@ -276,7 +276,10 @@ def _read_token_file(path: Path) -> str | None:
 
 def _write_token_file(path: Path, token: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(f"{token}\n", encoding="utf-8")
+    # Created 0600, so the token is never readable by others, even while it is written
+    handle = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(handle, "w", encoding="utf-8") as stream:
+        stream.write(f"{token}\n")
     path.chmod(0o600)
 
 
@@ -697,10 +700,10 @@ def cloud_logout(url: str | None = None) -> list[str]:
 
     Each stored token is revoked on the server first. If the server cannot be reached, the
     local copy is still removed, and you can revoke the token on the server's tokens page.
-    The keyring entry, the token file, and the file ``FW_TOKEN_FILE`` names are removed. For
-    the default server, the legacy keyring entry and ``~/.secrets/framework/token`` are removed
-    too. A token in ``FW_CLOUD_TOKEN`` is neither revoked nor removed, and stays in effect
-    until you unset it.
+    The keyring entry, the token files in Python's and R's config folders, and the file
+    ``FW_TOKEN_FILE`` names are removed. For the default server, the legacy keyring entry
+    and ``~/.secrets/framework/token`` are removed too. A token in ``FW_CLOUD_TOKEN`` is
+    neither revoked nor removed, and stays in effect until you unset it.
 
     Args:
         url: The server. Default: ``FW_CLOUD_URL``, then your saved default.
@@ -713,7 +716,8 @@ def cloud_logout(url: str | None = None) -> list[str]:
     server = cloud_server(url).url
     removed = []
     services = [keyring_service(server)] + ([LEGACY_SERVICE] if is_default(server) else [])
-    paths = [config_dir() / token_file_name(server)]
+    # Both folders cloud_token() reads: Python's and R's
+    paths = [config_dir() / token_file_name(server), r_config_dir() / token_file_name(server)]
     if is_default(server):
         paths.append(_legacy_token_file())
     if os.environ.get("FW_TOKEN_FILE"):
@@ -857,7 +861,9 @@ def cloud_sync(direction: str = "auto") -> int:
             return revision
 
     if direction == "pull":
-        if local is not None and local_changed:
+        # Without sync state, local edits can't be told apart: keep any mirror that differs
+        unknown = state is None and _document_hash(local) != _document_hash(remote.get("document"))
+        if local is not None and (local_changed or unknown):
             backup = document_path.with_name(
                 f"{document_path.name}.backup-{datetime.now():%Y%m%d-%H%M%S}"
             )
@@ -1105,7 +1111,12 @@ def data_verify(name: str) -> bool:
 
 
 def _zip(folder: Path, target: Path) -> int:
-    files = sorted(p for p in folder.rglob("*") if p.is_file())
+    from framework._paths import never_published
+
+    # Repository config and .env secrets never go out with a folder
+    files = sorted(
+        p for p in folder.rglob("*") if p.is_file() and not never_published(p.relative_to(folder))
+    )
     if not files:
         raise CloudError(f"Nothing to bundle in {folder}")
     with zipfile.ZipFile(target, "w", zipfile.ZIP_DEFLATED, compresslevel=9) as bundle:

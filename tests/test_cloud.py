@@ -327,6 +327,19 @@ def test_sync_pull_push_and_conflicts(project: Path, server: FakeCloud) -> None:
     assert fw.cloud_settings() == server.settings
 
 
+def test_sync_without_state_backs_up_a_local_mirror(project: Path, server: FakeCloud) -> None:
+    """With no sync state, a pull can't tell local edits apart, so it keeps a backup."""
+    os.environ["FW_CLOUD_TOKEN"] = "fw_0123456789"
+    fw.config_dir().mkdir(parents=True, exist_ok=True)
+    mirror = fw.config_dir() / "cloud-settings.yml"
+    _yaml.write(mirror, {"author": {"name": "Local only"}})
+    assert fw.cloud_sync() == 3
+    backups = list(fw.config_dir().glob("cloud-settings.yml.backup-*"))
+    assert len(backups) == 1
+    assert _yaml.read(backups[0]) == {"author": {"name": "Local only"}}
+    assert _yaml.read(mirror) == {"author": {"name": "Ada"}}
+
+
 def test_sync_needs_a_token(project: Path, server: FakeCloud) -> None:
     with pytest.raises(fw.CloudError, match=r"No cloud token found for framework\.pub"):
         fw.cloud_sync()
@@ -1368,6 +1381,49 @@ def test_logout_revokes_each_stored_token_once(
     fw.cloud_logout()
     revoked = [r.headers["Authorization"] for r in server.requests if r.method == "DELETE"]
     assert revoked == ["Bearer fw_same", "Bearer fw_other"]
+
+
+def test_logout_removes_and_revokes_rs_token_file(
+    project: Path, server: FakeCloud, keyring: dict[str, str]
+) -> None:
+    """cloud_token() reads R's token file, so logout revokes and removes it too."""
+    url = "https://cloud.example.edu"
+    r_file = r_config_dir() / cloud.token_file_name(url)
+    r_file.parent.mkdir(parents=True, exist_ok=True)
+    r_file.write_text("fw_r_token0123\n", encoding="utf-8")
+    assert cloud.cloud_token(url) == "fw_r_token0123"
+    server.route("DELETE", "/api/v1/token", lambda r: httpx.Response(204))
+    assert str(r_file) in fw.cloud_logout(url)
+    assert not r_file.exists()
+    assert cloud.cloud_token(url) is None
+    revoked = [r.headers["Authorization"] for r in server.requests if r.method == "DELETE"]
+    assert revoked == ["Bearer fw_r_token0123"]
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX file modes")
+def test_token_file_is_created_private(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The file is made with mode 0600, never readable by others while it is written."""
+    modes: list[int] = []
+    real_open = os.open
+
+    def spy(path: Any, flags: int, mode: int = 0o777, *args: Any, **kwargs: Any) -> int:
+        modes.append(mode)
+        return real_open(path, flags, mode, *args, **kwargs)
+
+    old = os.umask(0)
+    try:
+        monkeypatch.setattr(cloud.os, "open", spy)
+        path = tmp_path / "cfg" / "cloud-token"
+        cloud._write_token_file(path, "fw_0123456789")
+    finally:
+        os.umask(old)
+    assert path.read_text(encoding="utf-8") == "fw_0123456789\n"
+    assert path.stat().st_mode & 0o777 == 0o600
+    assert modes == [0o600]
+    # An existing file with wider permissions is narrowed too
+    path.chmod(0o644)
+    cloud._write_token_file(path, "fw_9876543210")
+    assert path.stat().st_mode & 0o777 == 0o600
 
 
 class FakeSecurity:

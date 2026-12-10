@@ -526,23 +526,35 @@ def _check_secrets(tracked: list[str]) -> tuple[pd.DataFrame, list[str]]:
 
 
 def _history_changes(output: str) -> list[dict[str, str]]:
-    """The file changes in ``git log --name-status`` output: one row per changed path with
-    its commit, date, and action. A rename or copy counts for the path it creates."""
+    """The file changes in ``git log --name-status -z`` output: one row per changed path
+    with its commit, date, and action. A rename or copy counts for the path it creates.
+
+    With ``-z``, paths are NUL-separated and never quoted, so non-ASCII names come through.
+    """
     rows: list[dict[str, str]] = []
     commit = date = None
-    for line in output.splitlines():
-        if re.match(r"^[0-9a-f]{40}\x1f", line):
-            commit, date = line.split("\x1f", 1)
+    tokens = output.split("\0")
+    i = 0
+    while i < len(tokens):
+        token = tokens[i]
+        i += 1
+        if re.match(r"^\n?[0-9a-f]{40}\x1f", token):
+            header, _, token = token.lstrip("\n").partition("\n")
+            commit, date = header.split("\x1f", 1)
+        status = token.strip("\n")
+        if commit is None or not re.match(r"^[AMDTRC][0-9]*$", status):
             continue
-        parts = line.split("\t")
-        if commit is None or len(parts) < 2 or not re.match(r"^[AMDTRC][0-9]*$", parts[0]):
+        width = 2 if status[0] in "RC" else 1
+        paths = tokens[i : i + width]
+        i += width
+        if len(paths) < width or not paths[-1]:
             continue
         rows.append(
             {
                 "hash": commit,
                 "date": date or "",
-                "action": _HISTORY_ACTIONS[parts[0][0]],
-                "file": parts[-1],
+                "action": _HISTORY_ACTIONS[status[0]],
+                "file": paths[-1],
             }
         )
     return rows
@@ -553,14 +565,15 @@ def _history_header_columns(root: Path, commit: str, name: str) -> list[str] | N
     to a temporary file that is removed right away; files over 50 MB are not read."""
     from framework._identifiers import header_columns
 
-    size = _git(root, "cat-file", "-s", f"{commit}:{name}")
+    # ./ : the name is relative to the project, which may be a folder of the repository
+    size = _git(root, "cat-file", "-s", f"{commit}:./{name}")
     try:
         if size.returncode != 0 or int(size.stdout.strip()) > _HISTORY_MAX_BYTES:
             return None
     except ValueError:
         return None
     blob = subprocess.run(
-        ["git", "-C", str(root), "cat-file", "blob", f"{commit}:{name}"],
+        ["git", "-C", str(root), "cat-file", "blob", f"{commit}:./{name}"],
         capture_output=True,
         check=False,
     )
@@ -584,7 +597,16 @@ def _check_history(
     deleted, renamed, or copied)."""
     from framework._identifiers import HEADER_TYPES, identifier_columns
 
-    args = ["log", "--all", "--pretty=format:%H%x1f%ad", "--date=iso", "--name-status"]
+    # --relative: only the project's folder of the repository, with paths from its root
+    args = [
+        "log",
+        "--all",
+        "--pretty=format:%H%x1f%ad",
+        "--date=iso",
+        "--name-status",
+        "-z",
+        "--relative",
+    ]
     if isinstance(depth, int):
         args.append(f"-{depth}")
     elif depth == "shallow":

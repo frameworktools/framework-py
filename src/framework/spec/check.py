@@ -87,14 +87,23 @@ WORKFLOW_FORMATS = {"quarto": "quarto", "jupyter": "jupyter", "scripts": "script
 _NOTEBOOK_FORMATS = tuple(WORKFLOW_FORMATS.values())
 
 
+# A .git segment in any case, with the trailing dots and spaces Windows drops
+_GIT_SEGMENT = re.compile(r"\.[Gg][Ii][Tt][. ]*")
+UNSAFE_PATH = "must be relative, stay inside the project, and stay out of .git"
+
+
 def is_safe_path(path: Any) -> bool:
-    """A relative path that stays inside the project."""
+    """A relative path that stays inside the project and out of any ``.git`` folder,
+    where a file such as ``.git/config`` or ``.git/hooks/*`` would make git run commands.
+    R: ``.spec_is_safe_path()``."""
+    if not isinstance(path, str) or not path:
+        return False
+    parts = path.split("/")
     return (
-        isinstance(path, str)
-        and bool(path)
-        and not re.match(r"^(/|[A-Za-z]:|~)", path)
+        not re.match(r"^(/|[A-Za-z]:|~)", path)
         and "\\" not in path
-        and ".." not in path.split("/")
+        and ".." not in parts
+        and not any(_GIT_SEGMENT.fullmatch(part) for part in parts)
     )
 
 
@@ -205,7 +214,7 @@ def spec_check(spec: dict[str, Any]) -> list[str]:
 
     def check_path(path: Any, where: str) -> None:
         if not is_safe_path(path):
-            add(f"{where}: path '{path}' must be relative and stay inside the project")
+            add(f"{where}: path '{path}' {UNSAFE_PATH}")
 
     for key, path in _dict(spec.get("directories")).items():
         check_path(path, f"directories.{key}")
@@ -308,7 +317,7 @@ def data_registry_problems(data: Any) -> list[str]:
         if not isinstance(path, str) or not path:
             add(f"{where}: missing path")
         elif not is_safe_path(path):
-            add(f"{where}: path '{path}' must be relative and stay inside the project")
+            add(f"{where}: path '{path}' {UNSAFE_PATH}")
         if entry.get("type") is not None and entry["type"] not in DATA_TYPES:
             add(f"{where}: type must be one of {', '.join(DATA_TYPES)}")
         if entry.get("delimiter") is not None and entry["delimiter"] not in DATA_DELIMITERS:

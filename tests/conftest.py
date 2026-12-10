@@ -114,6 +114,17 @@ def no_network(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(cloud, "_transport", httpx.MockTransport(refuse))
 
 
+@pytest.fixture(autouse=True)
+def no_legacy_token_file(
+    monkeypatch: pytest.MonkeyPatch, tmp_path_factory: pytest.TempPathFactory
+) -> None:
+    """Keep ~/.secrets/framework/token out of reach: logout removes it."""
+    from framework import cloud
+
+    legacy = tmp_path_factory.mktemp("legacy") / "token"
+    monkeypatch.setattr(cloud, "_legacy_token_file", lambda: legacy)
+
+
 def save_login(server: str = "https://framework.pub") -> None:
     """Record a login to ``server`` in fw's cloud.yml, as cloud_login() does.
 

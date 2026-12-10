@@ -27,6 +27,7 @@ import re
 import shutil
 import subprocess
 import tempfile
+import warnings
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
@@ -35,7 +36,7 @@ from typing import Any
 import pandas as pd
 
 from framework._log import inform
-from framework._paths import rendered_page
+from framework._paths import never_published, rendered_page
 from framework._private import (
     confirm_private_upload,
     include_private_arg,
@@ -43,7 +44,7 @@ from framework._private import (
     sensitive_reasons,
 )
 from framework.cloud import display_ignored, display_settings
-from framework.errors import FrameworkError
+from framework.errors import FrameworkError, FrameworkWarning
 from framework.publish_bundle import doc_title
 from framework.settings import settings_read
 
@@ -257,7 +258,8 @@ def upload_file(path: Path, dest: str, bucket: Bucket) -> str:
 
 def _files(folder: Path, recursive: bool, pattern: str | None) -> list[Path]:
     found = folder.rglob("*") if recursive else folder.iterdir()
-    files = sorted(p for p in found if p.is_file())
+    # Repository config and .env secrets never go out with a folder
+    files = sorted(p for p in found if p.is_file() and not never_published(p.relative_to(folder)))
     if pattern is not None:
         # Matched against the path inside the folder, so the folder's own location and its
         # parents' names never match
@@ -642,6 +644,7 @@ def publish(
     from framework.publish_bundle import (
         Destination,
         build_bundle,
+        describe,
         destination,
         publish_external,
         validate,
@@ -715,28 +718,30 @@ def publish(
         from framework._artifacts import table_slice
 
         source = table_slice(source, rows)
-    with (
-        _artifacts.figure_background(background),
-        tempfile.TemporaryDirectory(prefix="fw_publish_bundle_") as temp,
-    ):
-        bundle = Path(temp) / "bundle"
-        manifest = build_bundle(
-            source,
-            bundle,
-            slug=slug if isinstance(slug, str) else None,
-            title=title,
-            description=description,
-            kind=kind,
-            self_contained=self_contained,
-        )
-        if selected is not None and selected.driver != "cloud":
-            if dest is not None:
-                raise FrameworkError(
-                    f'Not used with to="{selected.driver}": dest. Name the folder with slug.'
-                )
-            if isinstance(slug, bool):
-                raise FrameworkError("slug=True/False is not used with bundle destinations.")
-            display_ignored(display, f'the "{selected.name}" destination')
+    if selected is not None and selected.driver != "cloud":
+        if dest is not None:
+            raise FrameworkError(
+                f'Not used with to="{selected.driver}": dest. Name the folder with slug.'
+            )
+        if isinstance(slug, bool):
+            raise FrameworkError("slug=True/False is not used with bundle destinations.")
+        display_ignored(display, f'the "{selected.name}" destination')
+        # Only bundle destinations build a bundle: Framework Cloud and storage buckets
+        # upload the source as it is, so a notebook is rendered once, or not at all
+        with (
+            _artifacts.figure_background(background),
+            tempfile.TemporaryDirectory(prefix="fw_publish_bundle_") as temp,
+        ):
+            bundle = Path(temp) / "bundle"
+            manifest = build_bundle(
+                source,
+                bundle,
+                slug=slug if isinstance(slug, str) else None,
+                title=title,
+                description=description,
+                kind=kind,
+                self_contained=self_contained,
+            )
             return publish_external(
                 source,
                 selected,
@@ -750,6 +755,8 @@ def publish(
                 built_bundle=bundle,
                 built_manifest=manifest,
             )
+
+    with _artifacts.figure_background(background):
 
         def record_legacy(path: Path, published: str | list[str]) -> None:
             import hashlib
@@ -780,7 +787,26 @@ def publish(
                 "size_bytes": sum(item.stat().st_size for item in paths),
                 "sha256": checksum,
             }
-            track_external(manifest, receipt, bundle, "public")
+            from framework.cloud import project_token
+
+            if project_token() is None:
+                return
+            try:
+                manifest = describe(
+                    source,
+                    slug=slug if isinstance(slug, str) else None,
+                    title=title,
+                    description=description,
+                    kind=kind,
+                )
+            except Exception as error:
+                warnings.warn(
+                    f"Published successfully, but cloud tracking failed: {error}",
+                    FrameworkWarning,
+                    stacklevel=3,
+                )
+                return
+            track_external(manifest, receipt, path, "public")
 
         return _publish_legacy(
             source,

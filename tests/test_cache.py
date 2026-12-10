@@ -280,3 +280,28 @@ def test_change_messages_name_the_entry(
     stored = json.loads(db.get_meta(_depends.META_PREFIX + "fit") or "{}")
     assert {d["ref"] for d in stored["dependencies"]} >= {"value 2", "value 3"}
     assert all(set(d) == {"kind", "ref", "hash"} for d in stored["dependencies"])
+
+
+def test_a_failed_write_leaves_the_stored_value(
+    cache_project: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Cache files are written to a temporary file, then moved into place, so a reader
+    never sees a half-written file."""
+    import pickle
+
+    dump = pickle.dump
+    fw.cache("kept", {"a": 1})
+    path = cache_dir() / "kept.pickle"
+    before = path.read_bytes()
+
+    def broken(value: object, handle: object, *args: object, **kwargs: object) -> None:
+        handle.write(b"\x80\x05partial")  # type: ignore[attr-defined]
+        raise OSError("disk full")
+
+    monkeypatch.setattr(pickle, "dump", broken)
+    with pytest.raises(OSError, match="disk full"):
+        fw.cache("kept", {"a": 2})
+    assert path.read_bytes() == before
+    assert sorted(p.name for p in cache_dir().iterdir()) == ["kept.pickle"]
+    monkeypatch.setattr(pickle, "dump", dump)
+    assert fw.cache_get("kept") == {"a": 1}

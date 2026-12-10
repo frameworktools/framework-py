@@ -17,7 +17,7 @@ from typing import Any
 from framework import _yaml
 from framework.catalog import _pathless_entry, catalog_locate
 from framework.errors import FrameworkError
-from framework.spec.check import DATA_FIELDS
+from framework.spec.check import DATA_FIELDS, data_registry_problems
 
 _LOCK = ".framework/data.lock.json"
 _PATH = "/api/v1/projects/data"
@@ -297,11 +297,24 @@ def _pull_plan(
     registry = _call(token, server)
     revision = str(registry.get("revision") or "")
     local = _local(root)
-    cloud = {
-        str(r["name"]): r
-        for r in registry.get("entries") or []
-        if isinstance(r, dict) and r.get("name")
-    }
+    cloud: dict[str, dict[str, Any]] = {}
+    for r in registry.get("entries") or []:
+        if not isinstance(r, dict) or not isinstance(r.get("name"), str) or not r["name"]:
+            raise FrameworkError(
+                "Framework Cloud sent a data entry without a name. Nothing changed."
+            )
+        cloud[r["name"]] = r
+    # Entries become settings and file paths here: check them as spec_check() does
+    problems = data_registry_problems(
+        {
+            name: {k: v for k, v in row.items() if k in DATA_FIELDS and v is not None}
+            for name, row in cloud.items()
+        }
+    )
+    if problems:
+        raise FrameworkError(
+            f"Framework Cloud sent an invalid data registry: {problems[0]}. Nothing changed."
+        )
     added = [cloud[n] for n in cloud if n not in local]
     differ = [n for n in cloud if n in local and not _same(local[n], cloud[n])]
     kept_local = [n for n in local if n not in cloud]

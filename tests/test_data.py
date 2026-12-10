@@ -585,6 +585,23 @@ def test_excel_takes_r_argument_names(workbook: Path) -> None:
         fw.data_read("inputs/raw/book.xlsx", sheet=1, sheet_name=0)
 
 
+def test_text_columns_keep_missing_values(data_project: Path, workbook: Path) -> None:
+    """col_types "c" and Excel "text" leave a missing cell missing, never "nan"."""
+    path = data_project / "inputs/raw/gaps.csv"
+    path.write_text("id,name,score\n1,,2.5\n2,bob,\n", encoding="utf-8")
+    frame = fw.data_read("inputs/raw/gaps.csv", col_types="ccc")
+    assert frame["name"].isna().tolist() == [True, False]
+    assert frame["score"].isna().tolist() == [False, True]
+    assert "nan" not in frame["name"].tolist() + frame["score"].tolist()
+    mapped = fw.data_read("inputs/raw/gaps.csv", col_types={"name": "c"})
+    assert mapped["name"].isna().tolist() == [True, False]
+
+    typed = fw.data_read("inputs/raw/book.xlsx", col_types="text")
+    assert typed["name"].isna().tolist() == [False, False, True]
+    assert typed["note"].isna().tolist() == [False, True, False]
+    assert "nan" not in typed["note"].tolist()
+
+
 def test_csv_takes_readr_argument_names(data_project: Path) -> None:
     path = data_project / "inputs/raw/export.csv"
     path.write_text(

@@ -95,7 +95,7 @@ def _record(path: Path, type: str, public: bool) -> None:
     name = _result_name(path)
     digest = file_hash(path) if path.is_file() else None
     now = db.timestamp()
-    with db.connect() as connection:
+    with db.connect(write=True) as connection:
         if not connection.execute("SELECT id FROM results WHERE name = ?", (name,)).fetchone():
             connection.execute("UPDATE results SET name = ? WHERE name = ?", (name, path.name))
         if connection.execute("SELECT id FROM results WHERE name = ?", (name,)).fetchone():
