@@ -465,8 +465,8 @@ def test_history_of_a_project_inside_a_larger_repository(tmp_path: Path, repo: P
     """Paths are the project's, and other folders of the repository aren't reported."""
     outer = tmp_path / "outer"
     project = outer / "study"
-    shutil.move(str(repo), project)
-    shutil.rmtree(project / ".git")
+    # Copied, not moved: Windows can't move the working folder or git's read-only objects
+    shutil.copytree(repo, project, ignore=shutil.ignore_patterns(".git"))
     (project / "settings.yml").write_text(
         "default:\n  directories:\n    inputs_private_raw: data/restricted\n", encoding="utf-8"
     )
