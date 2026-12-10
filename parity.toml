@@ -209,6 +209,10 @@ note = "Summarizes the R global environment, which has no Python counterpart"
 status = "r-only"
 note = "Summarizes the R global environment, which has no Python counterpart"
 
+[functions.flatten_versions]
+python = "flatten_versions"
+status = "ported"
+
 [functions.fw_config_dir]
 python = "config_dir"
 status = "renamed"
@@ -219,6 +223,11 @@ python = "snippet"
 status = "renamed"
 usage = "with snippet(label): ..."
 note = "A with block in place of a code argument"
+
+[functions.fw_structure]
+python = "structure"
+status = "renamed"
+note = "The module name already says framework"
 
 [functions.git_add]
 status = "omitted"
@@ -437,6 +446,10 @@ status = "ported"
 python = "publish_dir"
 status = "ported"
 
+[functions.publish_dag]
+python = "publish_dag"
+status = "ported"
+
 [functions.publish_list]
 python = "publish_list"
 status = "ported"
@@ -449,6 +462,10 @@ status = "ported"
 python = "snippet"
 status = "folded"
 note = "In Jupyter and Quarto, the %%fw_snippet cell magic runs and publishes a cell. fw snippet publish publishes a cell of a saved notebook"
+
+[functions.publish_structure]
+python = "publish_structure"
+status = "ported"
 
 [functions.quarto_generate_all]
 python = "quarto_generate_all"

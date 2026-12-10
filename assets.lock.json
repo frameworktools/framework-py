@@ -1,5 +1,5 @@
 {
-  "commit": "b802721207d0f9f318301b008bc1c39c104620dc",
+  "commit": "26bf6a46fce62b9cbe092a2fceb135cff449eec6",
   "files": {
     "docs/docs-site.md": {
       "sha256": "be34e19dacbe77390e41986e47bac11d95ace1e458e6fec868e2b279a9e7c497",
@@ -30,7 +30,7 @@
       "source": "inst/features/renv.json"
     },
     "src/framework/_assets/features/targets.json": {
-      "sha256": "cef009f74f591727572d42b9c58df4ca36e7fae2b107b359f4ba12209991ef2c",
+      "sha256": "2dea2063653cc960672a55d633ae5da5f3b471d905e77d64c3949d2f6b5531ce",
       "source": "inst/features/targets.json"
     },
     "src/framework/_assets/features/uv.json": {
@@ -50,15 +50,15 @@
       "source": "inst/schema/docs-reference.v1.json"
     },
     "src/framework/_assets/schema/layer.v1.json": {
-      "sha256": "2f403177e5340e1fdd1c36bbfd0f68420002dc2b1f8b3f8e866d407ef9c5f449",
+      "sha256": "db8da8a9db9f7570b6bbf04f397e3ad194fc66f422077fcdec2551247fb0e470",
       "source": "inst/schema/layer.v1.json"
     },
     "src/framework/_assets/schema/layers.v1.json": {
-      "sha256": "9d80faabc8f4001e9160b6b648ea69939a706fd1e55dc87d93bd77207528ab55",
+      "sha256": "3cbef68f72cda3f005ada9935a797acc65164768d9f6de682f3a5b90c87fea66",
       "source": "inst/schema/layers.v1.json"
     },
     "src/framework/_assets/schema/spec.v1.json": {
-      "sha256": "1a4bd871d0e2cb5719ba915d37fc4b47253d60f1200731699a114590adec3780",
+      "sha256": "df3422bd1b193c9c7461320d3198912f7aaf2797a1d6f45a6407c9579d105c4c",
       "source": "inst/schema/spec.v1.json"
     },
     "src/framework/_assets/sets/packages/bayes-r.json": {
@@ -230,7 +230,7 @@
       "source": "tests/integration/sqlserver/init.sql"
     },
     "tests/shared/NAMESPACE": {
-      "sha256": "2536e2d76e9b352a47d6f2c93845fa12c09c4f8fe068b2f823529f7be7e3b638",
+      "sha256": "06c8ffdc08ae1899b7fabcc5afa2a0478d40703ce237f8072d7ac4abcd0e3a10",
       "source": "NAMESPACE"
     },
     "tests/shared/conformance/README.md": {
@@ -738,6 +738,6 @@
       "source": "inst/conformance/skills/upgrade-diverged.json"
     }
   },
-  "ref": "v2.1.0",
+  "ref": "v2.1.10",
   "source": "framework (R package)"
 }
