@@ -19,16 +19,16 @@ PRIVATE = "PRIVATE_SUBJECT_682917"
 def prepare(source: Any, root: Path) -> dict[str, Any]:
     folder = root / "bundle"
     manifest = build_bundle(source, folder)
-    doc = json.loads((folder / "representation.json").read_text())
+    doc = json.loads((folder / "representation.json").read_text(encoding="utf-8"))
     assert doc["schema"] == "framework.artifact/v1"
-    assert doc == json.loads((folder / manifest["original"]).read_text())
+    assert doc == json.loads((folder / manifest["original"]).read_text(encoding="utf-8"))
     assert not (folder / "data.csv").exists()
     for cloud in (True, False):
         path = storage._artifact_file(source, root, cloud=cloud)
-        assert json.loads(path.read_text()) == doc
+        assert json.loads(path.read_text(encoding="utf-8")) == doc
     for path in folder.rglob("*"):
         if path.is_file():
-            text = path.read_text()
+            text = path.read_text(encoding="utf-8")
             assert PRIVATE not in text and str(root) not in text
     for t in doc["tables"]:
         assert t["row_count"] == len(t["rows"])
@@ -290,7 +290,7 @@ def test_panels_and_graphics(tmp_path: Path) -> None:
         ax.plot([1, 2], [3, 4])
         ax.set_title("Panel " + name)
     for obj in (axes, list(axes.values()), tuple(axes.values())):
-        svg = storage._artifact_file(obj, tmp_path, cloud=True).read_text()
+        svg = storage._artifact_file(obj, tmp_path, cloud=True).read_text(encoding="utf-8")
         assert "Panel a" in svg and "Panel b" in svg
     with pytest.raises(FrameworkError, match="one Figure"):
         storage._artifact_file([axes["a"], figure().subplots()], tmp_path, cloud=True)
@@ -305,7 +305,7 @@ def test_plotnine_composition(data: pd.DataFrame, tmp_path: Path) -> None:
     before = plt.get_fignums()
     chart = p.ggplot(data, p.aes("x", "y")) + p.geom_point()
     combo = (chart + p.ggtitle("First panel")) | (chart + p.ggtitle("Second panel"))
-    text = storage._artifact_file(combo, tmp_path, cloud=True).read_text()
+    text = storage._artifact_file(combo, tmp_path, cloud=True).read_text(encoding="utf-8")
     assert "First panel" in text and "Second panel" in text and PRIVATE not in text
     assert plt.get_fignums() == before
 
@@ -314,7 +314,7 @@ def test_seaborn_objects(data: pd.DataFrame, tmp_path: Path) -> None:
     so = pytest.importorskip("seaborn.objects")
     plot = so.Plot(data, x="x", y="y").add(so.Dot())
     path = storage._artifact_file(plot, tmp_path, cloud=True)
-    assert path.stat().st_size > 1000 and PRIVATE not in path.read_text()
+    assert path.stat().st_size > 1000 and PRIVATE not in path.read_text(encoding="utf-8")
 
 
 def test_reject_ambiguous_inputs(tmp_path: Path) -> None:
@@ -332,12 +332,12 @@ def test_reject_ambiguous_inputs(tmp_path: Path) -> None:
         sliced = _artifacts.table_slice(data, rows)
         root = tmp_path / f"slice{rows}"
         build_bundle(sliced, root)
-        result = json.loads((root / "representation.json").read_text())["tables"][0]
+        result = json.loads((root / "representation.json").read_text(encoding="utf-8"))["tables"][0]
         assert result["columns"] == full["columns"]
         assert result["columns"][0]["summary"]["top"][0] == {"value": PRIVATE, "count": 2}
         assert result["rows"] == full["rows"][:rows]
         if (root / "data.csv").exists():
-            assert PRIVATE not in (root / "data.csv").read_text()
+            assert PRIVATE not in (root / "data.csv").read_text(encoding="utf-8")
 
 
 def test_term_tests_and_scipy_pairwise(data: pd.DataFrame, tmp_path: Path) -> None:
@@ -381,7 +381,7 @@ def test_stored_paths_commands_and_text_summaries(data: pd.DataFrame, tmp_path: 
     assert "formula" not in doc and "936627.193" not in json.dumps(doc)
     with pytest.raises(FrameworkError, match="reviewed"):
         _artifacts.structured(model.summary())
-    names = ["A/B; Trial", "Adjusted ($)"]
+    names = ["A/B; Trial", "Ajusté (β)"]
     comparison = prepare(dict.fromkeys(names, model), tmp_path / "comparison")
     assert frame(comparison).model.tolist() == names
 
@@ -417,7 +417,7 @@ def test_explicit_panel_and_animation_boundary(tmp_path: Path) -> None:
     line = left.subplots().plot([1, 2, 3])
     right.subplots().set_title("Other panel")
     svg = storage._artifact_file(left, tmp_path, cloud=True)
-    assert "Other panel" in svg.read_text()
+    assert "Other panel" in svg.read_text(encoding="utf-8")
     FigureCanvasAgg(fig)
     animation = ArtistAnimation(fig, [line])
     fig.canvas.draw()
