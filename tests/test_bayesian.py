@@ -113,7 +113,7 @@ def test_posterior_summaries(tmp_path: Path) -> None:
     assert frame.loc["alpha", "conf_low"] == pytest.approx(low)
     assert frame.loc["alpha", "conf_high"] == pytest.approx(high)
     gentoo = draws["beta"][:, :, 2].ravel()
-    assert frame.loc["beta[Gentoo]", "estimate"] == pytest.approx(gentoo.mean())
+    assert frame.loc["beta[Gentoo]", "estimate"] == gentoo.mean()
     assert frame["rhat"].between(0.95, 1.05).all()
     assert (frame["ess_bulk"] > 100).all() and (frame["ess_tail"] > 100).all()
     assert metrics(document) == {
@@ -141,7 +141,7 @@ def test_posterior_without_sample_stats(tmp_path: Path) -> None:
     }
 
 
-def test_posterior_skips_large_variables(tmp_path: Path) -> None:
+def test_posterior_skips_unidentified_latent_vector(tmp_path: Path) -> None:
     rng = np.random.default_rng(2)
     data = _posterior(posterior={"latent": rng.normal(size=(2, 30, 500))})
     with pytest.raises(FrameworkError, match="no posterior parameters"):
@@ -158,7 +158,14 @@ def test_posterior_bundle_keeps_no_draws(tmp_path: Path) -> None:
         "model.json",
         "representation.json",
     ]
-    assert (tmp_path / "bundle" / "model.json").stat().st_size < 10_000
+    model = tmp_path / "bundle" / "model.json"
+    assert model.stat().st_size < 10_000
+    assert [row[0] for row in json.loads(model.read_text())["tables"][0]["rows"]] == [
+        "alpha",
+        "beta[0]",
+        "beta[1]",
+        "beta[2]",
+    ]
 
 
 # --------------------------------------------------------------------------- figures
@@ -262,7 +269,7 @@ def test_bambi_logit(tmp_path: Path, bambi_logit: tuple[Any, Any]) -> None:
     assert [c["name"] for c in document["tables"][0]["columns"]] == COLUMNS + RATIO
     effects = tables(document)["Population-level effects"].set_index("term")
     assert list(effects.index) == [
-        "(Intercept)",
+        "Intercept",
         "flipper_length_mm",
         "species[Chinstrap]",
         "species[Gentoo]",
@@ -276,12 +283,12 @@ def test_bambi_logit(tmp_path: Path, bambi_logit: tuple[Any, Any]) -> None:
     assert row["ratio_conf_low"] == pytest.approx(np.exp(row["conf_low"]))
     assert row["ratio_conf_high"] == pytest.approx(np.exp(row["conf_high"]))
     # The intercept's exponent is a baseline, not a ratio
-    assert effects.loc["(Intercept)", RATIO].isna().all()
+    assert effects.loc["Intercept", RATIO].isna().all()
     groups = tables(document)["Group-level effects"]
     assert list(groups.columns) == ["group", *COLUMNS]
     assert groups[["group", "term"]].values.tolist() == [["island", "1|island_sigma"]]
     priors = tables(document)["Priors"]
-    assert list(priors["parameter"]) == ["(Intercept)", "flipper_length_mm", "species", "1|island"]
+    assert list(priors["parameter"]) == ["Intercept", "flipper_length_mm", "species", "1|island"]
     assert priors["prior"].str.match(r"^\w+\(").all()
     assert "HalfNormal" in priors["prior"].iloc[-1]
     stats = metrics(document)
@@ -372,3 +379,35 @@ def test_bambi_poisson_rate_ratio_and_constant_parameters(tmp_path: Path) -> Non
     found = tables(document)
     assert list(found["Distributional parameters"]["term"]) == ["alpha"]
     assert "alpha" in set(found["Priors"]["parameter"])
+
+
+def test_short_subject_vectors_and_predictions_do_not_leave_the_bundle(tmp_path: Path) -> None:
+    rng = np.random.default_rng(9)
+    data = _posterior(
+        posterior={
+            "alpha": rng.normal(size=(2, 100)),
+            "subject_offset": rng.normal(size=(2, 100, 3)),
+            "predicted": rng.normal(size=(2, 100, 3)),
+        },
+        dims={"subject_offset": ["subjects"], "predicted": ["people"]},
+        coords={"subjects": [f"{PRIVATE}-{i}" for i in range(3)]},
+    )
+    bundle = tmp_path / "safe"
+    build_bundle(data, bundle)
+    for file in bundle.iterdir():
+        text = file.read_text()
+        assert PRIVATE not in text and "subject_offset" not in text and '"predicted"' not in text
+
+
+def test_large_named_parameter_preserves_coordinates(tmp_path: Path) -> None:
+    values = np.random.default_rng(12).normal(size=(2, 100, 101))
+    labels = [f"A/B; {i}" for i in range(101)]
+    data = _posterior(
+        posterior={"beta": values}, dims={"beta": ["category"]}, coords={"category": labels}
+    )
+    _, document = export(data, tmp_path)
+    rows = tables(document)["Posterior summaries"]
+    assert rows.term.tolist() == [f"beta[{label}]" for label in labels]
+    np.testing.assert_array_equal(
+        rows.estimate, [values[:, :, i].ravel().mean() for i in range(101)]
+    )

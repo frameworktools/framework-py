@@ -151,13 +151,59 @@ Supported file inputs:
 - `.qmd` and `.ipynb` notebooks (rendered to HTML before upload)
 - Images, PDFs, CSV, JSON, text, and binary files
 
-`publish()` also converts live Python objects into structured interactive representations without uploading raw training rows, residuals, fitted values, or pickled model objects:
+### Fitted results
 
-- **Tables:** `pandas` and `polars` DataFrames/Series, 1D/2D `numpy` arrays, `pandas.crosstab()`, and `statsmodels` `anova_lm()` tables export all rows plus column profiles (missing counts, distinct counts, numeric histograms, and top values). Integers outside `±9,007,199,254,740,991` serialize as strings to preserve exact IDs. `pandas` `Styler` objects export as formatted HTML tables.
-- **Hypothesis tests:** `scipy.stats` results (`ttest_ind()`, `pearsonr()`, `chi2_contingency()`, `mannwhitneyu()`, `shapiro()`, and others) export method, test statistic, degrees of freedom, p-value, and confidence intervals.
-- **Statistical and ML models:** `statsmodels` results (OLS, WLS, GLM, Logit, Probit, Poisson, NegativeBinomial, MixedLM, QuantReg, MNLogit, and others) export coefficients, standard errors, p-values, 95% Wald intervals, fit statistics, formula, family/link, and variance components. Fitted `scikit-learn` linear models export coefficients; tree, `xgboost`, and `lightgbm` models export feature importances and hyperparameters.
-- **Bayesian models:** ArviZ `InferenceData` exports posterior summaries for each named variable: posterior mean, posterior SD, a 95% equal-tailed credible interval, R-hat, and bulk and tail ESS, plus chains, draws, warmup, sampler, and divergent transitions. Variables indexed by observation and variables with more than 100 elements are left out. Pass the Bambi model that produced it as `model` to add the family, formula, odds or rate ratios summarized over the exponentiated draws, group-level standard deviations, priors, and the model's variables. Draws, observed data, and LOO results are never exported.
-- **Figures:** `matplotlib` Figures/Axes (including ArviZ plots) and `seaborn` plots/grids export as SVG (or PNG above 5 MB), `plotly` Figures export as HTML, and `altair` charts export as Vega-Lite JSON.
+Pass a fitted result directly to `publish()`. Framework extracts selected statistics locally and sends a `framework.artifact/v1` JSON document. Folder bundles use the same document for the reader and download. Storage buckets now receive the same JSON for statsmodels results, replacing the full HTML summary.
+
+Model summaries omit training rows, subject effects, individual predictions, residual vectors, posterior draws, and stored commands or paths. Framework preserves labels, codes, small cells, and fitted curve points. To inspect the exported fields before sharing, publish to a local folder.
+
+| Input | Shared information |
+| --- | --- |
+| statsmodels OLS, WLS, GLS, GLM, discrete, and quantile regression | Coefficient statistics, intervals, fit measures, formulas, and selected variable metadata when available. |
+| MixedLM and Bayesian mixed GLMs | Fixed effects and variance summaries. Bayesian mixed GLMs report posterior means and SDs for fixed effects and log SDs for variance components. |
+| Robust linear models, GEE, ordinal, and zero-inflated fits | Loss or working correlation when applicable. Ordinal thresholds retain the fitted parameterization. Count, inflation, and dispersion terms are distinguished. |
+| ARIMA, SARIMAX, and AutoReg | Parameter estimates and model metadata such as order or lag count, with frequency when available. |
+| SciPy and statsmodels inference | Scalar tests, t/F contrasts, Wald tests by term, repeated-measures ANOVA, Tukey or Games-Howell comparisons, and single-outcome average marginal effects. |
+| Scikit-learn linear and tree models, XGBoost, and LightGBM | Coefficients or feature importance and selected hyperparameters. |
+| Pipelines and refitted grid or randomized searches | Final estimator in transformed feature space, plus split count and best mean score when available. Step names, cache locations, search grids, and fold results stay local. |
+| PCA, incremental PCA, and truncated SVD | Explained variance and component directions. Scores stay local. |
+| K-means and kernel SVMs | Counts, inertia, or kernel information. Assignments, centroids, and support vectors stay local. |
+| Scikit-learn metric displays | Labeled confusion matrix or every point in a single ROC or precision-recall display, with AUC or average precision when available. The display determines which points exist. |
+
+For a comparison, supply a dictionary of two or more fitted models keyed by name or code. Each model needs a coefficient or importance table. The report includes selected fit statistics and the main table from each model. Check that the samples, outcomes, and likelihoods make the statistics comparable.
+
+```python
+fw.publish({"Unadjusted": simple_fit, "Adjusted": adjusted_fit})
+fw.publish(adjusted_fit.t_test("treatment = 0"))
+fw.publish(logit_fit.get_margeff(at="overall"))
+fw.publish(confusion_display)
+```
+
+Cloud accepts up to 10 result tables, 1,000 rows per table, 50 columns per table, and 50 metrics in an 8 MiB document. A result exceeding these limits fails locally. Select reporting times in the estimator or supply a custom table to control the included fields.
+
+Use the fit itself for statsmodels. An arbitrary list, a printed summary, a prediction object, or an unsupported estimator needs a manually reviewed aggregate table. Converting a fitted object to text, a pickle, or a DataFrame of its attributes can expose private data.
+
+### Survival analysis
+
+Right-censored `lifelines.KaplanMeierFitter` and statsmodels `SurvfuncRight` fits retain each estimator's time points and survival probabilities. A dictionary keeps its stratum names or codes alongside each fit's label. There is no minimum stratum size or common time grid.
+
+Statsmodels supplies event times, standard errors, and counts when available. Lifelines supplies its fitted timeline and confidence bounds, including custom reporting times and interval labels. Counts come from the event table only at exact matching times. Exact times and small counts can reveal individual events.
+
+```python
+fw.publish({"Control": control_km, "Treatment": treatment_km}, title="Survival by week")
+fw.publish(cox_fit)
+fw.publish(logrank_result)
+```
+
+Statsmodels also supports `CumIncidenceRight` estimates at every fitted time by cause code and `PHReg`. Lifelines supports Cox regression, Weibull, log-normal, and log-logistic accelerated failure time models, standard log-rank tests, and proportional hazards tests. AFT coefficients retain their distribution component. For interval-censored curves, supply a custom summary table. For a custom curve and risk table, review and share the complete figure.
+
+### Explicit tables and figures
+
+Passing a table or figure deliberately shares its contents. The protections for fitted models do not apply to extracted arrays, prediction Series, rendered reports, or plots. A scatter plot can show individual records. SVG contains positions, text, and possibly links. Interactive Plotly HTML and Altair Vega-Lite JSON can embed underlying data, including tooltip fields. Review the complete figure, including other panels and annotations.
+
+- Pandas and Polars tables, Series, and ordinary one- or two-dimensional NumPy arrays include rows. Meaningful pandas indexes become columns, including dates and timezone offsets. Specify the time unit and frequency when sharing a series. A pandas Styler carries formatted HTML.
+- Matplotlib figures, axes, subfigures, subplot mosaics, and sequences of axes from one figure share the **whole parent figure**. Seaborn grids and objects, plotnine plots and compositions, and ArviZ plots use the same static formats. Cloud and bundles use SVG with PNG fallback above 5 MB. Buckets use PNG. Render animations separately.
+- Pass a supported metric display to share only the metrics. Passing its Matplotlib figure shares the rendered figure instead.
 
 ```python
 fw.publish(figure, to="cloud", slug="treatment-effect", title="Treatment effect")
@@ -174,15 +220,17 @@ fw.publish(penguins, rows={"last": 5})                # The last 5 rows
 fw.publish(penguins, rows=0)                          # The column profile alone, with no rows
 ```
 
-Use `rows` in place of `df.head()`, which publishes a 5-row table, or `df.info()`, which returns None. In a project with `security: sensitive: true`, a slice and a profile are confirmed like any DataFrame: column profiles can show values such as the most frequent strings.
+Every slice, including `rows=0`, keeps the full column profiles. Cloud limits frequent-value entries to 80 characters. The exporter rejects longer entries before upload. Frequent values, ranges, and dates may reveal information about omitted rows. To restrict profiles to an approved subset, pass the subset itself. Sensitive projects still require confirmation.
 
-A Bambi model's `fit()` returns its posterior; publish the posterior with the model:
+### Bayesian models
+
+ArviZ InferenceData or DataTree shares parameter means, SDs, equal-tailed 95% intervals, and available diagnostics. Named parameter dimensions retain their coordinate labels. Standard coefficient vectors such as `beta` use their indexes when unlabeled. Observation dimensions, recognized subject effects, and unidentified latent vectors are excluded. ArviZ alone cannot establish the meaning of arbitrary custom dimensions. For model-aware terms, pass the Bambi model that produced the posterior. This adds population effects, group-level standard deviations, priors, and variable information. Inspect the parameter and level names before sharing.
 
 ```python
 model = bmb.Model("heavy ~ flipper_length_mm + species + (1|island)", penguins, family="bernoulli")
 idata = model.fit(random_seed=1)
 fw.publish(idata, model=model, to="cloud", slug="heavy-penguins")
-fw.publish(az.plot_forest(idata), to="cloud", slug="heavy-penguins-forest")
+fw.publish(az.plot_forest(idata, var_names=["flipper_length_mm"]), to="cloud", slug="heavy-penguins-forest")
 ```
 
 Each publish creates a new artifact version. Metadata arguments include `title`, `description`, `kind`, `password` (minimum 8 characters), and `visibility` (`"public"`, `"unlisted"`, or `"private"`). New string-slug artifacts default to `"unlisted"`, existing artifacts retain their visibility unless `visibility` is set, `slug=True` enables a public slug derived from the filename, and `slug=False` reverts to unlisted. Public artifacts resolve at `/@handle/project/slug` once a handle is set under **Account > Account details**.

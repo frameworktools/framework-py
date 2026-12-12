@@ -284,8 +284,10 @@ def build_bundle(
                 )
             )
     else:
-        representation = _artifacts.structured(source)
         path = _artifact_file(source, target, cloud=True)
+        # The reader and downloadable JSON must describe the same local extraction.
+        if path.name in {"model.json", "test.json", "table.json", "dag.json"}:
+            representation = json.loads(path.read_text(encoding="utf-8"))
         original = path.name
         name = str(kind or (representation or {}).get("kind") or path.stem)
         kind = (
