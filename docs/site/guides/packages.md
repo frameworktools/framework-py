@@ -105,7 +105,13 @@ Data registry (revision 8c1d…): up to date
 
 `push_all()` previews remote changes first and prompts `Push these changes? [y/n]`. Cloud-only packages and catalog entries remain on the server unless `remove=True` is passed. `framework-py` and unpinned Quarto/Jupyter support packages are excluded from the pushed package list.
 
-Framework tracks base revisions in `.framework/setup.lock.json`, `.framework/data.lock.json`, and `.framework/skills.lock.json`. If a section advanced on Framework Cloud since your last sync, `push_all()` stops that section with `Pull first: pull_all()` unless `force=True` is passed. Non-interactive runs require `confirm=True` (or `dry_run=True`). In a terminal, `fw pull` and `fw push` run the same workflow.
+Cloud can save package and data registry changes for projects created from a blueprint or an explicit structure. Some servers also preview changes for projects registered by name and type alone or from a saved spec with [cloud_register()](ref:cloud_register), then reject the actual push with "This project has no blueprint." `force=True` cannot bypass that restriction.
+
+Package sync reads `[project].dependencies`. If a requirement uses extras such as `requests[socks]`, an environment marker, a custom `[tool.uv.sources]` entry, or a URL that Cloud cannot represent, Framework skips the entire package section in both directions. This keeps a push with `remove=True` from deleting packages whose requirements it could not read. Skills and data registry entries can still sync. Check `fw.push_all(dry_run=True)["failed"]` before applying changes.
+
+GitHub requirements such as `tool @ git+https://github.com/lab/tool@v2` keep their revision. If Cloud stores an existing revision in a separate `ref` field, Framework reads it on pull. To change that pin, edit the project setup on Cloud first, then pull again.
+
+Framework tracks base revisions in `.framework/setup.lock.json`, `.framework/data.lock.json`, and `.framework/skills.lock.json`. If a section advanced on Framework Cloud since your last sync, `push_all()` stops that section with `Pull first: pull_all()` unless `force=True` is passed. Even with `force=True`, if the package or data registry revision changes between preview and confirmation, rerun the push to review the new changes. Non-interactive runs require `confirm=True` (or `dry_run=True`). In a terminal, `fw pull` and `fw push` run the same workflow.
 
 ## Package inspection
 

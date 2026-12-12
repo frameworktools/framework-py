@@ -106,3 +106,45 @@ def test_another_account_cannot_use_this_project(registered: dict[str, Any]) -> 
     except cloud.CloudError:
         return
     assert slug not in str(listing)
+
+
+def test_push_and_pull_project_setup(staging: str, project: Path) -> None:
+    """Use the structure-based registration that lets Cloud save setup changes."""
+    name = f"ci-py-sync-{uuid.uuid4().hex[:10]}"
+    assert cloud.register_project(project, name, "project", spec={}) is not None
+    token = cloud.project_token(project)
+    assert token is not None
+
+    def remote(section: str) -> Any:
+        return cloud.api(f"/api/v1/projects/{section}", token, staging)
+
+    settings = project / "settings.yml"
+    settings.write_text("default:\n  data:\n    survey: inputs/survey.csv\n", encoding="utf-8")
+    pyproject = project / "pyproject.toml"
+    pyproject.write_text(
+        '[project]\nname="sync-test"\nversion="0.1.0"\n'
+        'dependencies=["packaging>=24", "sample @ git+https://github.com/lab/sample.git@v2"]\n',
+        encoding="utf-8",
+    )
+    before = remote("setup"), remote("data")
+    preview = fw.push_all(project, dry_run=True, remove=True)
+    assert not preview["failed"]
+    assert (remote("setup"), remote("data")) == before
+    pushed = fw.push_all(project, confirm=True, remove=True)
+    assert {"packages", "data_registry"} <= set(pushed["applied"])
+    packages = {row["name"]: row for row in remote("setup")["packages"]}
+    assert set(packages) == {"sample", "packaging"}
+    assert packages["sample"]["repo"] == "lab/sample@v2"
+    assert packages["packaging"]["version"] == ">=24"
+    assert remote("data")["entries"][0]["path"] == "inputs/survey.csv"
+
+    # The matching local packages need no installation. Restore only the data definition.
+    settings.write_text("default:\n  data: {}\n", encoding="utf-8")
+    plan = fw.pull_all(project, dry_run=True)
+    assert not plan["failed"]
+    assert not plan["packages"]["added"] and not plan["packages"]["differ_kept"]
+    assert plan["data_registry"]["added"] == ["survey"]
+    fw.pull_all(project, confirm=True)
+    assert "inputs/survey.csv" in settings.read_text(encoding="utf-8")
+    assert not (project / "inputs/survey.csv").exists()
+    assert not fw.push_all(project, confirm=True)["applied"]

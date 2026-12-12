@@ -11,27 +11,31 @@ registry. ``pull_skills()`` / ``push_skills()`` and ``pull_data_registry()`` /
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import re
 import sys
+import tomllib
 from collections.abc import Collection, Iterator
 from contextlib import contextmanager
-from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+from packaging.requirements import InvalidRequirement, Requirement
+from packaging.specifiers import InvalidSpecifier, SpecifierSet
+
+from framework._files import staged_file
+from framework._sync_revision import read_lock, write_revision
 from framework.errors import FrameworkError
 
 _LOCK = ".framework/setup.lock.json"
 # framework-py itself, and the packages Framework adds for a workflow's tools, are
 # not part of the setup when unpinned: every project gets them.
 _IMPLIED = {"framework-py", "ipykernel", "nbformat", "nbclient", "jupyterlab"}
-_REQUIREMENT = re.compile(
-    r"^\s*(?P<name>[A-Za-z0-9][A-Za-z0-9._-]*)\s*(\[[^\]]*\])?\s*"
-    r"(?:@\s*(?P<url>\S+)|(?P<spec>[^;@]*))?\s*(;.*)?$"
+_GITHUB = re.compile(
+    r"^git\+https://github\.com/(?P<repo>[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+?)(?:\.git)?(?:@(?P<ref>[^@#?\s]+))?$"
 )
-_GITHUB = re.compile(r"^git\+https://github\.com/(?P<repo>[^@#\s]+?)(?:\.git)?(?:@(?P<ref>\S+))?$")
 
 
 def _key(name: str) -> str:
@@ -40,23 +44,29 @@ def _key(name: str) -> str:
 
 def _row(requirement: str) -> dict[str, Any] | None:
     """A pyproject.toml requirement as a setup package row, or None for one Cloud can't hold."""
-    match = _REQUIREMENT.match(requirement)
-    if match is None:
+    try:
+        parsed = Requirement(requirement)
+    except InvalidRequirement:
+        return None
+    if parsed.extras or parsed.marker:
         return None
     row: dict[str, Any] = {
-        "name": match["name"],
+        "name": parsed.name,
         "source": "pypi",
         "version": None,
         "auto_attach": False,
         "repo": None,
     }
-    if match["url"]:
-        github = _GITHUB.match(match["url"])
+    if parsed.url:
+        github = _GITHUB.fullmatch(parsed.url)
         if github is None:
             return None
         row.update(source="github", repo=github["repo"])
-    elif match["spec"] and match["spec"].strip():
-        row["version"] = re.sub(r"\s+", "", match["spec"])
+        if github["ref"]:
+            row["ref"] = github["ref"]
+    elif parsed.specifier:
+        # Preserve the author's constraint order in previews and on Cloud.
+        row["version"] = "".join(requirement.strip()[len(parsed.name) :].split()).strip("()")
     return row
 
 
@@ -72,13 +82,16 @@ def _same(local: dict[str, Any], cloud: dict[str, Any]) -> bool:
     if (local.get("source") or "pypi") != (cloud.get("source") or "pypi"):
         return False
     if local.get("source") == "github":
-        return local.get("repo") == cloud.get("repo")
-    return _version(local) == _version(cloud)
+        return local.get("repo") == cloud.get("repo") and (local.get("ref") or None) == (
+            cloud.get("ref") or None
+        )
+    return SpecifierSet(_version(local) or "") == SpecifierSet(_version(cloud) or "")
 
 
 def _describe(row: dict[str, Any]) -> str:
     if row.get("source") == "github":
-        return f"github {row.get('repo')}"
+        ref = f"@{row['ref']}" if row.get("ref") else ""
+        return f"github {row.get('repo')}{ref}"
     return _version(row) or "any version"
 
 
@@ -88,15 +101,48 @@ def _local(root: Path, cloud: Collection[str]) -> tuple[dict[str, dict[str, Any]
     framework-py and the workflow tool packages count only when ``cloud``, the normalized
     names of the setup's packages, lists them too, or when they are pinned.
     """
-    from framework.packages import _dependencies
+    from framework.packages import _pyproject
 
+    try:
+        config = tomllib.loads(_pyproject(root).read_text(encoding="utf-8"))
+    except tomllib.TOMLDecodeError as error:
+        raise FrameworkError("Cannot sync packages from invalid pyproject.toml.") from error
+    project = config.get("project")
+    if (
+        not isinstance(project, dict)
+        or not isinstance(project.get("dynamic", []), list)
+        or "dependencies" in project.get("dynamic", [])
+    ):
+        raise FrameworkError("Cannot sync a missing or dynamic project dependency list.")
+    dependencies = project.get("dependencies", [])
+    if not isinstance(dependencies, list) or not all(isinstance(d, str) for d in dependencies):
+        raise FrameworkError("Invalid project.dependencies in pyproject.toml.")
+    table = config
+    for field in ("tool", "uv", "sources"):
+        table = table.get(field, {})
+        if not isinstance(table, dict):
+            raise FrameworkError("Invalid tool.uv.sources in pyproject.toml.")
+    sources = {_key(k) for k in table}
+    for key in cloud:
+        if key in sources:
+            raise FrameworkError(f"Cannot sync {key} without losing its uv source.")
     rows: dict[str, dict[str, Any]] = {}
     requirements: dict[str, str] = {}
-    for requirement in _dependencies(root):
+    for requirement in dependencies:
         row = _row(requirement)
         if row is None:
-            continue
+            # Never flatten conditional dependencies or disclose direct URLs in previews.
+            name = re.match(r"[\w.-]+", requirement.strip())
+            label = name.group() if name else "an invalid requirement"
+            raise FrameworkError(
+                f"Cannot sync {label} without losing its extras, environment marker or source. "
+                "The package list was left unchanged."
+            )
         key = _key(row["name"])
+        if key in sources:
+            raise FrameworkError(f"Cannot sync {row['name']} without losing its uv source.")
+        if key in rows:
+            raise FrameworkError(f"Cannot sync duplicate requirements for {key}.")
         implied = key in _IMPLIED and row["version"] is None and row["source"] == "pypi"
         if implied and key not in cloud:
             continue
@@ -117,27 +163,6 @@ def _other_language(language: str, function: str) -> FrameworkError | None:
         f"This is {name} project on Framework Cloud. Use {package} {function}() "
         f"or fw {function.split('_')[0]}. Nothing changed."
     )
-
-
-def _lock_read(root: Path) -> dict[str, Any]:
-    path = root / _LOCK
-    try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return {}
-    return data if isinstance(data, dict) else {}
-
-
-def _lock_write(root: Path, revision: str, server: str) -> None:
-    path = root / _LOCK
-    path.parent.mkdir(parents=True, exist_ok=True)
-    data = {
-        "schema": 1,
-        "revision": revision,
-        "server": server,
-        "updated_at": datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
-    }
-    path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
 
 
 def _connection(root: Path) -> tuple[str, str]:
@@ -220,6 +245,7 @@ def _install(root: Path, requirements: list[str]) -> None:
     from framework.packages import (
         _add_to_pyproject,
         _check,
+        _dependencies,
         _pyproject,
         _refresh_agents_md,
         _run,
@@ -227,31 +253,31 @@ def _install(root: Path, requirements: list[str]) -> None:
     )
 
     uv = _uv()
-    if uv is not None:
-        # uv add replaces the requirement of a package already listed. --raw keeps each
-        # as Cloud has it: no added lower bound, and a GitHub URL stays in dependencies
-        _check(_run([uv, "add", "--raw", *requirements], root), "uv add")
-    else:
-        path = _pyproject(root)
+    path = _pyproject(root)
+    existing = {_key(Requirement(d).name) for d in _dependencies(root)}
+    files = [path, root / "uv.lock"] if uv else [path]
+    before = {p: p.read_bytes() if p.exists() else None for p in files}
+    try:
         for requirement in requirements:
-            _replace_requirement(path, requirement)
-            _add_to_pyproject(path, requirement)
-        _check(_run([sys.executable, "-m", "pip", "install", *requirements], root), "pip install")
-    _refresh_agents_md(root)
-
-
-def _replace_requirement(path: Path, requirement: str) -> None:
-    """Without uv: swap an existing requirement for the same package, keeping the layout."""
-    from framework.packages import _dependencies, _package_name
-
-    key = _key(_package_name(requirement))
-    text = path.read_text(encoding="utf-8")
-    for old in _dependencies(path.parent):
-        if _key(_package_name(old)) == key and old != requirement:
-            text = re.sub(
-                r"([\"'])" + re.escape(old) + r"\1", json.dumps(requirement), text, count=1
+            # uv add keeps an existing version when given only the name.
+            if not uv or _key(requirement) in existing:
+                _add_to_pyproject(path, requirement, replace=True)
+        if uv:
+            _check(_run([uv, "add", "--raw", *requirements], root), "uv add")
+        else:
+            _check(
+                _run([sys.executable, "-m", "pip", "install", *requirements], root), "pip install"
             )
-    path.write_text(text, encoding="utf-8")
+    except BaseException:
+        # Installers can edit either file in place. Hard-link backups would change too.
+        for file, original in before.items():
+            if original is None:
+                file.unlink(missing_ok=True)
+            elif not file.exists() or file.read_bytes() != original:
+                with staged_file(file) as temporary:
+                    temporary.write_bytes(original)
+        raise
+    _refresh_agents_md(root)
 
 
 # Parts ---------------------------------------------------------------------------------------
@@ -272,7 +298,7 @@ def _strip(message: str) -> str:
 def _plan(label: str, make: Any) -> dict[str, Any]:
     try:
         plan: dict[str, Any] = make()
-    except FrameworkError as error:
+    except (FrameworkError, OSError) as error:
         plan = {"error": _strip(str(error)), "pending": False, "quiet": False}
     plan["label"] = label
     plan.setdefault("title", label)
@@ -305,7 +331,7 @@ def _apply(parts: dict[str, dict[str, Any]]) -> dict[str, Any]:
             continue
         try:
             value = part["apply"]()
-        except FrameworkError as error:
+        except (FrameworkError, OSError) as error:
             out["failed"][part["label"]] = _strip(str(error))
             continue
         out["values"][name] = value
@@ -337,7 +363,9 @@ def _setup(root: Path) -> tuple[str, str, dict[str, Any]]:
         raise
     except CloudError as error:
         raise _unreachable(error) from error
-    return server, token, setup if isinstance(setup, dict) else {}
+    if not isinstance(setup, dict) or not setup.get("revision"):
+        raise CloudError("Framework Cloud sent an incomplete project setup. Nothing changed.")
+    return server, token, setup
 
 
 def _names(plans: list[dict[str, Any]]) -> str:
@@ -347,8 +375,102 @@ def _names(plans: list[dict[str, Any]]) -> str:
 # Pull ----------------------------------------------------------------------------------------
 
 
+def _cloud_packages(setup: dict[str, Any], token: str, server: str) -> dict[str, dict[str, Any]]:
+    """Index by Python package identity while keeping Cloud's case-sensitive names."""
+    from framework.cloud import _request
+    from framework.spec.check import _PACKAGE
+    from framework.spec.merge import merge_layers
+
+    rows = setup.get("packages")
+    if not isinstance(rows, list):
+        raise FrameworkError("Cloud sent an invalid package list.")
+    cloud: dict[str, dict[str, Any]] = {}
+    definitions = None
+    for item in rows:
+        if not isinstance(item, dict):
+            raise FrameworkError("Cloud sent an invalid package row.")
+        row = dict(item)
+        name = row.get("name")
+        if not isinstance(name, str) or not _PACKAGE.fullmatch(name):
+            raise FrameworkError(f"Cloud's package list has an invalid package name '{name}'.")
+        key = _key(name)
+        if key in cloud:
+            raise FrameworkError(f"Cloud lists {name} more than once under equivalent names.")
+        if row.get("source") == "github":
+            repo = row.get("repo")
+            if not isinstance(repo, str) or not repo:
+                raise FrameworkError(f"Cloud has no GitHub repository for {name}.")
+            # The setup endpoint omits separate refs. The full project layer keeps them.
+            if "ref" not in row and "@" not in repo:
+                if definitions is None:
+                    envelope = _request("/api/v1/projects/pull", token, server).json()
+                    if not isinstance(envelope, dict) or envelope.get("spec_version") != 1:
+                        raise FrameworkError("Cannot verify Cloud's GitHub revisions.")
+                    spec = merge_layers(envelope.get("layers") or []).spec
+                    definitions = (spec.get("packages") or {}).get("default_packages") or {}
+                definition = definitions.get(name) or {}
+                if definition.get("repo") != repo:
+                    raise FrameworkError(
+                        f"Cannot verify the GitHub revision of {name}. Pull again."
+                    )
+                row["ref"] = definition.get("ref")
+            if "@" in repo:
+                row["repo"], row["ref"] = repo.split("@", 1)
+                if item.get("ref") or not row["ref"]:
+                    raise FrameworkError(f"Ambiguous GitHub revision for {name}.")
+            reference = f"@{row['ref']}" if row.get("ref") else ""
+            if not _GITHUB.fullmatch(f"git+https://github.com/{row['repo']}{reference}"):
+                raise FrameworkError(f"Cloud has an unsupported GitHub URL for {name}.")
+            row["repo"] = row["repo"].removesuffix(".git")
+        elif row.get("source") in (None, "pypi"):
+            try:
+                SpecifierSet(_version(row) or "")
+            except InvalidSpecifier as error:
+                raise FrameworkError(f"Cloud has an invalid version for {name}.") from error
+        else:
+            raise FrameworkError(f"Unsupported package source for {name}.")
+        cloud[key] = row
+    return cloud
+
+
+def _packages_hash(rows: dict[str, dict[str, Any]]) -> str:
+    """Cloud revisions include skills. Compare packages separately, including layer pins."""
+    values = [
+        (r["name"], r.get("source") or "pypi", r.get("version"), r.get("repo"), r.get("ref"))
+        for _, r in sorted(rows.items())
+    ]
+    return hashlib.sha256(json.dumps(values).encode()).hexdigest()
+
+
+def _desired(
+    local: dict[str, Any], current: dict[str, Any] | None, original: dict[str, Any] | None
+) -> dict[str, Any]:
+    """The server compares raw names and repo strings and preserves separate layer refs."""
+    row = dict(local)
+    if current is not None and original is not None:
+        if _same(local, current):
+            return {
+                k: original.get(k) for k in ("name", "source", "version", "repo", "auto_attach")
+            }
+        row["name"] = current["name"]
+        if (
+            row["source"] == "github"
+            and current.get("ref")
+            and "@" not in (original.get("repo") or "")
+        ):
+            raise FrameworkError(
+                f"Cloud keeps a separate GitHub revision for {row['name']}. "
+                "Change it in the project setup first."
+            )
+    ref = row.pop("ref", None)
+    if ref:
+        # Cloud accepts owner/repo@ref. A standalone ref in a POST is ignored.
+        row["repo"] += f"@{ref}"
+    return row
+
+
 def _packages_pull_plan(
-    root: Path, server: str, setup: dict[str, Any], overwrite: bool
+    root: Path, server: str, token: str, setup: dict[str, Any], overwrite: bool
 ) -> dict[str, Any]:
     """Packages: what Cloud's package list adds or changes here."""
     from framework._log import inform
@@ -357,8 +479,10 @@ def _packages_pull_plan(
     revision = str(setup.get("revision") or "")
     language = setup.get("language") or "python"
 
+    fingerprint = None
+
     def settle() -> None:
-        _lock_write(root, revision, server)
+        write_revision(root / _LOCK, revision, server, packages_hash=fingerprint)
 
     if language != "python":
         return {
@@ -369,17 +493,9 @@ def _packages_pull_plan(
             "packages": {"added": [], "changed": [], "differ_kept": [], "kept_local": []},
             "apply": settle,
         }
-    from framework.spec.check import _PACKAGE
-
-    rows = [p for p in setup.get("packages") or [] if isinstance(p, dict)]
-    for row in rows:
-        # A name such as --index-url=... would reach uv or pip as an option
-        if not isinstance(row.get("name"), str) or not _PACKAGE.match(row["name"]):
-            raise FrameworkError(
-                f"Cloud's package list has an invalid package name '{row.get('name')}'."
-            )
-    cloud = {_key(p["name"]): p for p in rows}
-    local, _ = _local(root, cloud)
+    cloud = _cloud_packages(setup, token, server)
+    fingerprint = _packages_hash(cloud)
+    local, snapshot = _local(root, cloud)
     added = [cloud[k] for k in cloud if k not in local]
     differ = [(local[k], cloud[k]) for k in cloud if k in local and not _same(local[k], cloud[k])]
     kept_local = [local[k]["name"] for k in local if k not in cloud]
@@ -403,6 +519,8 @@ def _packages_pull_plan(
 
     def apply() -> None:
         if requirements:
+            if _local(root, cloud)[1] != snapshot:
+                raise FrameworkError("Dependencies changed after preview. Run the pull again.")
             _install(root, requirements)
             inform(f"✓ Packages: {len(requirements)} added or updated")
         settle()
@@ -427,7 +545,7 @@ def _packages_pull_plan(
 def _skills_pull_plan(root: Path, overwrite: bool) -> dict[str, Any]:
     """Skills: what pull_skills() would add, update, or keep."""
     from framework._log import inform
-    from framework.skill_pull import _BACKUPS, pull_skills, row_text
+    from framework.skill_pull import _BACKUPS, _pull_skills, pull_skills, row_text
 
     with _quiet():
         plan = pull_skills(root, overwrite=overwrite, dry_run=True)
@@ -453,7 +571,7 @@ def _skills_pull_plan(root: Path, overwrite: bool) -> dict[str, Any]:
         if not pending:
             return None
         with _quiet():
-            result = pull_skills(root, overwrite=overwrite)
+            result = _pull_skills(root, overwrite, False, expected=plan)
         inform(f"✓ {result['message']}")
         return result
 
@@ -490,6 +608,9 @@ def pull_all(
     everywhere: a package or entry whose local settings differ, and a locally edited skill,
     are kept unless ``overwrite=True`` (edited skills are backed up first).
 
+    GitHub dependencies retain their revision pins. Requirements with extras, environment
+    markers, or unsupported sources stop the package sync to avoid losing those details.
+
     The revisions pulled are kept in ``.framework/setup.lock.json`` (packages) and
     ``.framework/data.lock.json`` (data registry) for ``push_all()``. When a part cannot be
     read or applied, the others still proceed, and the error names which parts were applied
@@ -525,7 +646,9 @@ def pull_all(
         raise refusal
 
     parts = {
-        "packages": _plan("Packages", lambda: _packages_pull_plan(root, server, setup, overwrite)),
+        "packages": _plan(
+            "Packages", lambda: _packages_pull_plan(root, server, token, setup, overwrite)
+        ),
         "skills": _plan("Skills", lambda: _skills_pull_plan(root, overwrite)),
         "data_registry": _plan(
             "Data registry", lambda: _data_pull_plan(root, server, token, overwrite)
@@ -625,17 +748,24 @@ def _packages_push_plan(
             "changes": none,
             "apply": lambda: None,
         }
-    # The base revision for a project that never pulled its package list
-    base = _lock_read(root).get("revision") or setup.get("revision")
-    cloud = {_key(p["name"]) for p in setup.get("packages") or [] if isinstance(p, dict)}
-    local, _ = _local(root, cloud)
+    lock = read_lock(root / _LOCK, server)
+    cloud = _cloud_packages(setup, token, server)
+    base = lock.get("revision") or setup["revision"]
+    if lock.get("packages_hash") == _packages_hash(cloud):
+        # A skill update alone must not block a package push. The server still
+        # checks this revision at preview and again at confirmation.
+        base = setup["revision"]
+    originals = {_key(p["name"]): p for p in setup["packages"]}
+    local, snapshot = _local(root, cloud)
+    desired = [_desired(row, cloud.get(k), originals.get(k)) for k, row in local.items()]
 
     def send(dry: bool) -> dict[str, Any]:
         body = {
-            "base_revision": base,
-            "packages": [{**row, "auto_attach": False} for row in local.values()],
+            # Force can override the old lock, never a change made after preview.
+            "base_revision": base if dry else preview["revision"],
+            "packages": desired,
             "remove": remove,
-            "force": force,
+            "force": force and dry,
             "dry_run": dry,
         }
         try:
@@ -649,9 +779,19 @@ def _packages_push_plan(
             ) from error
         except (CloudOfflineError, _MissingEndpointError) as error:
             raise _unreachable(error) from error
-        return reply if isinstance(reply, dict) else {}
+        if (
+            not isinstance(reply, dict)
+            or not reply.get("revision")
+            or not isinstance(reply.get("changes"), dict)
+        ):
+            raise CloudError(
+                "Cloud sent an incomplete package response. Pull again to verify the package list."
+            )
+        return reply
 
     preview = send(True)
+    if preview["revision"] != setup["revision"]:
+        raise CloudError("Cloud's packages changed during preview. Run the push again.")
     changes = preview.get("changes") or {}
     added = [p["name"] for p in changes.get("added") or []]
     changed = changes.get("changed") or []
@@ -691,10 +831,20 @@ def _packages_push_plan(
     def apply() -> dict[str, Any] | None:
         if not pending:
             return None
+        if _local(root, cloud)[1] != snapshot:
+            raise FrameworkError("Dependencies changed after preview. Run the push again.")
         reply = send(False)
         revision = str(reply.get("revision") or "")
-        _lock_write(root, revision, server)
         done = reply.get("changes") or changes
+        # Keep Cloud's original spelling and any separate refs on unchanged rows.
+        saved = dict(cloud)
+        for item in done.get("removed") or []:
+            saved.pop(_key(item["name"]), None)
+        for item in [*done.get("added", []), *done.get("changed", [])]:
+            key = _key(item["name"])
+            if key in local:
+                saved[key] = {**local[key], "name": item["name"]}
+        write_revision(root / _LOCK, revision, server, packages_hash=_packages_hash(saved))
         parts = [
             f"{len(done.get(key) or [])} {key}"
             for key in ("added", "changed", "removed")
@@ -713,6 +863,9 @@ def _packages_push_plan(
         "changes": {"added": added, "changed": changed, "removed": removed, "kept": kept},
         "apply": apply,
     }
+
+
+_PUSH_PROBLEMS = ("refused", "failed", "diverged", "missing")
 
 
 def _skills_push_plan(root: Path, force: bool) -> dict[str, Any]:
@@ -755,7 +908,7 @@ def _skills_push_plan(root: Path, force: bool) -> dict[str, Any]:
     prep = _push_prepare(root, force, server, token)
     rows = _rows(prep["plan"].steps, "push", prep["lock"], prep["errors"], verb="push")
     pushes = [r for r in rows if r["status"] == "pushed"]
-    problems = [r for r in rows if r["status"] in ("refused", "failed", "missing")]
+    problems = [r for r in rows if r["status"] in _PUSH_PROBLEMS]
     untracked = [r for r in rows if r["status"] == "untracked"]
 
     lines: list[str] = []
@@ -774,7 +927,7 @@ def _skills_push_plan(root: Path, force: bool) -> dict[str, Any]:
         pushed = [r for r in done if r["status"] == "pushed"]
         if pushed:
             inform(f"✓ Skills pushed: {_names(pushed)}")
-        bad = [r for r in done if r["status"] in ("refused", "failed")]
+        bad = [r for r in done if r["status"] in _PUSH_PROBLEMS]
         if bad:
             why = "; ".join(
                 f"{r['name']}: {push_text(r, force='push_all(force=True)').rstrip('.')}"
@@ -832,11 +985,15 @@ def push_all(
     asks "Push these changes?" once. framework-py and the unpinned workflow tool packages
     every project gets are not sent.
 
+    GitHub dependencies retain their revision pins. Requirements with extras, environment
+    markers, or unsupported sources stop the package sync to avoid losing those details.
+
     Packages and data entries only on Cloud stay there unless ``remove=True``. When a part
     changed on Cloud since this project last pulled it (the revisions in
     ``.framework/setup.lock.json`` and ``.framework/data.lock.json``, and each skill's in
     ``.framework/skills.lock.json``), that part is refused with "Pull first";
-    ``force=True`` replaces Cloud's newer changes. Edited skills need ``cloud_login()``;
+    ``force=True`` replaces the changes in the preview. If the package or data revision
+    changes again before confirmation, rerun the push. Edited skills need ``cloud_login()``;
     packages and the data registry go with the project token. Only data definitions are
     sent, never data files or hashes.
 
@@ -849,7 +1006,7 @@ def push_all(
         remove: Remove packages and data entries from Cloud that this project does not have.
         force: Push even when a part changed on Cloud since the last pull.
         confirm: True pushes without asking; False cancels. None asks in a console.
-        dry_run: List the changes and send nothing.
+        dry_run: Send the preview requests without saving changes.
 
     Returns:
         A dict: ``packages`` and ``data_registry`` (each with ``revision`` and Cloud's
@@ -907,9 +1064,7 @@ def push_all(
     }
     # A skill that can't be pushed (failed, diverged, or missing) is a failure, in a dry
     # run too, as pull_all() reports one
-    skill_problem = _skill_problems(
-        {"skills": parts["skills"].get("plans") or []}, ("failed", "diverged", "missing")
-    )
+    skill_problem = _skill_problems({"skills": parts["skills"].get("plans") or []}, _PUSH_PROBLEMS)
     if skill_problem:
         result["failed"].setdefault("skills", skill_problem)
     if dry_run:

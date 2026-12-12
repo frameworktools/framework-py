@@ -36,7 +36,7 @@ from typing import Any
 import pandas as pd
 
 from framework._log import inform
-from framework._paths import never_published, rendered_page
+from framework._paths import publish_files, rendered_page
 from framework._private import (
     confirm_private_upload,
     include_private_arg,
@@ -257,9 +257,7 @@ def upload_file(path: Path, dest: str, bucket: Bucket) -> str:
 
 
 def _files(folder: Path, recursive: bool, pattern: str | None) -> list[Path]:
-    found = folder.rglob("*") if recursive else folder.iterdir()
-    # Repository config and .env secrets never go out with a folder
-    files = sorted(p for p in found if p.is_file() and not never_published(p.relative_to(folder)))
+    files = publish_files(folder, recursive)
     if pattern is not None:
         # Matched against the path inside the folder, so the folder's own location and its
         # parents' names never match

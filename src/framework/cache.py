@@ -12,9 +12,11 @@ Only load caches you trust: reading a pickle can run code.
 from __future__ import annotations
 
 import functools
+import hashlib
 import os
 import pickle
 import re
+import sqlite3
 import tempfile
 import warnings
 from collections.abc import Callable
@@ -25,6 +27,7 @@ from typing import Any, TypeVar, overload
 import pandas as pd
 
 from framework import _depends, db
+from framework._files import check_destination, check_destinations, recover_files
 from framework._log import inform
 from framework._paths import in_root, relative_to_root
 from framework.errors import CacheWarning, FrameworkError, IntegrityError
@@ -87,11 +90,13 @@ def _default_expire() -> float | None:
     return normalize_expire_after(value)
 
 
-def _row(name: str) -> dict[str, Any] | None:
-    with db.connect() as connection:
-        row = connection.execute(
-            "SELECT name, file_path, hash, expire_at FROM cache WHERE name = ?", (name,)
-        ).fetchone()
+def _row(connection: sqlite3.Connection, name: str) -> dict[str, Any] | None:
+    # Read the hash and dependency key from one SQLite snapshot.
+    row = connection.execute(
+        "SELECT name, file_path, hash, expire_at, cache.updated_at, meta.value AS dependencies "
+        "FROM cache LEFT JOIN meta ON meta.key = ? WHERE name = ?",
+        (_depends.META_PREFIX + name, name),
+    ).fetchone()
     return dict(row) if row is not None else None
 
 
@@ -107,12 +112,25 @@ def _candidates(name: str, file: str | Path | None, row: dict[str, Any] | None) 
     return paths
 
 
-def _remove(name: str, file: str | Path | None) -> None:
-    for path in _candidates(name, file, _row(name)):
-        path.unlink(missing_ok=True)
-    with db.connect() as connection:
+def _delete_files(paths: set[Path], caller: str) -> None:
+    check_destinations(paths, caller)
+    with recover_files(paths):
+        for path in paths:
+            path.unlink(missing_ok=True)
+
+
+def _remove(name: str, file: str | Path | None, expired: dict[str, Any] | None = None) -> None:
+    with db.connect(write=True) as connection:
+        row = _row(connection, name)
+        if expired is not None and row != expired:
+            return  # A writer already replaced the expired entry.
+        paths = set(_candidates(name, file, row))
+        # An explicit override used to read a cache is not necessarily a cache file.
+        if expired is not None:
+            paths = set(_candidates(name, None, row))
         connection.execute("DELETE FROM cache WHERE name = ?", (name,))
-    _depends.forget(name)
+        _depends.record(connection, name, None)
+        _delete_files(paths, "cache_forget()")
 
 
 def cache(
@@ -127,7 +145,8 @@ def cache(
     Args:
         name: The cache name.
         value: The value. DataFrames are stored as Parquet, anything else with pickle.
-        file: Store the value in this file instead of the cache folder.
+        file: Store the value in this file instead of the cache folder. The format
+            follows the value. The .rds extension is reserved for R.
         expire_after: Hours until the value expires, or a string like
             ``"30 minutes"`` or ``"2 days"``. Default: ``options.data.cache_default_expire`` in the
             settings, else never.
@@ -150,12 +169,9 @@ def _store(
     path = (
         Path(file) if file is not None else cache_dir() / f"{name}{_FORMATS[0 if is_frame else 1]}"
     )
-    # A cache file never replaces locked data
-    from framework.data import locked_data_at, locked_message
-
-    held = locked_data_at(path)
-    if held is not None:
-        raise IntegrityError(locked_message("cache()", held, "Store the cache in another file."))
+    check_destination(path, "cache()")
+    if path.suffix.lower() == _R_FORMAT:
+        raise FrameworkError("The .rds extension is reserved for R cache files.")
     if not path.parent.is_dir():
         path.parent.mkdir(parents=True, exist_ok=True)
         inform(f"Creating cache directory: {path.parent}")
@@ -174,8 +190,8 @@ def _store(
         expire_at = now + hours * 3600 if hours is not None else None
         root = project_root()
         record = (relative_to_root(path, root), file_hash(Path(temporary)), expire_at, now)
-        with db.connect(root, write=True) as connection:
-            Path(temporary).replace(path)
+        with db.connect(root, write=True, files=(path,)) as connection:
+            check_destination(path, "cache()")
             if connection.execute("SELECT 1 FROM cache WHERE name = ?", (name,)).fetchone():
                 connection.execute(
                     "UPDATE cache SET file_path = ?, hash = ?, expire_at = ?, last_read_at = ?, "
@@ -188,9 +204,10 @@ def _store(
                     "created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
                     (name, *record, now, now),
                 )
+            _depends.record(connection, name, dependencies)
+            Path(temporary).replace(path)
     finally:
         Path(temporary).unlink(missing_ok=True)
-    _depends.record(name, dependencies)
     return value
 
 
@@ -209,16 +226,23 @@ def _lookup(
     them, an entry's recorded dependencies are hashed again, and a change is a miss with a
     warning; the fresh list is appended to ``carried`` so the recomputed value keeps it.
     """
-    row = _row(name)
+    with db.connect() as connection:
+        row = _row(connection, name)
     if row is None:
         inform(f"Cache '{name}' not found")
         return _MISSING
 
+    stored = _depends.decode(row["dependencies"])
+    changed: list[str] = []
+    if dependencies is None and stored is not None:
+        fresh, changed = _depends.recheck(stored[1])
+        if carried is not None:
+            carried.append(fresh)
     path = next((p for p in _candidates(name, file, row) if p.is_file()), None)
     if path is None:
         inform(f"Cache '{name}' not found")
         return _MISSING
-    if path.suffix == _R_FORMAT:
+    if path.suffix.lower() == _R_FORMAT:
         warnings.warn(
             f"Cache '{name}' was saved by R (.rds), so Python treats it as a miss. "
             "R's entry is left in place.",
@@ -230,49 +254,49 @@ def _lookup(
     expire_at = db.parse_timestamp(row["expire_at"])
     if expire_at is not None and datetime.now().astimezone() > expire_at:
         inform(f"Cache '{name}' has expired")
-        _remove(name, file)
+        _remove(name, file, expired=row)
         return _MISSING
 
-    if row["hash"] and file_hash(path) != row["hash"]:
-        warnings.warn(
-            f"Hash mismatch for cache '{name}' - cache may be corrupted", CacheWarning, stacklevel=3
-        )
-        return _MISSING
-
-    stored = _depends.recorded(name)
     if dependencies is not None:
         if stored is None or stored[0] != _depends.key(dependencies):
             changed = _depends.changed_between(stored[1] if stored else [], dependencies)
             inform(f"Cache '{name}' is out of date: {_depends.listing(changed)} changed")
             return _MISSING
-    elif stored is not None:
-        fresh, changed = _depends.recheck(stored[1])
-        if carried is not None:
-            carried.append(fresh)
-        if changed:
-            warnings.warn(
-                f"Cache '{name}' is older than its dependencies: "
-                f"{_depends.listing(changed)} changed since it was stored, so it is treated "
-                "as a miss. Pass depends_on= to cache_remember() to recompute it without "
-                "this warning.",
-                CacheWarning,
-                stacklevel=3,
-            )
-            return _MISSING
+    elif changed:
+        warnings.warn(
+            f"Cache '{name}' is older than its dependencies: "
+            f"{_depends.listing(changed)} changed since it was stored, so it is treated "
+            "as a miss. Pass depends_on= to cache_remember() to recompute it without "
+            "this warning.",
+            CacheWarning,
+            stacklevel=3,
+        )
+        return _MISSING
 
     try:
-        if path.suffix == ".parquet":
-            value = pd.read_parquet(path)
-        else:
-            with path.open("rb") as handle:
-                value = pickle.load(handle)
+        # Verify and decode the same open file even if another writer replaces its path.
+        with path.open("rb") as handle:
+            if row["hash"] and hashlib.file_digest(handle, "sha256").hexdigest() != row["hash"]:
+                warnings.warn(
+                    f"Hash mismatch for cache '{name}' - cache may be corrupted",
+                    CacheWarning,
+                    stacklevel=3,
+                )
+                return _MISSING
+            handle.seek(0)
+            parquet = handle.read(4) == b"PAR1"
+            handle.seek(0)
+            value = pd.read_parquet(handle) if parquet else pickle.load(handle)
+    except CacheWarning:
+        raise
     except Exception as error:
         warnings.warn(f"Failed to read cache '{name}': {error}", CacheWarning, stacklevel=3)
         return _MISSING
 
     with db.connect() as connection:
         connection.execute(
-            "UPDATE cache SET last_read_at = ? WHERE name = ?", (db.timestamp(), name)
+            "UPDATE cache SET last_read_at = ? WHERE name = ? AND hash IS ?",
+            (db.timestamp(), name, row["hash"]),
         )
     return value
 
@@ -353,7 +377,8 @@ def cache_remember(
     Args:
         name: The cache name.
         compute: Computes the value on a miss.
-        file: Store the value in this file instead of the cache folder.
+        file: Store the value in this file instead of the cache folder. The format
+            follows the value. The .rds extension is reserved for R.
         expire_after: Hours until the value expires, or a string like ``"30 minutes"`` or
             ``"2 days"``.
         refresh: Recompute even when cached. A function is called to decide.
@@ -394,7 +419,10 @@ def cache_remember(
     carried: list[list[_depends.Dependency]] = []
     if should_refresh:
         inform(f"Cache '{name}' refresh requested")
-        _remove(name, file)
+        if file is not None:
+            check_destination(Path(file), "cache_remember()")
+        if dependencies is None and (stored := _depends.recorded(name)) is not None:
+            dependencies, _ = _depends.recheck(stored[1])
     else:
         value = _lookup(name, file, dependencies, carried)
         if value is not _MISSING:
@@ -406,6 +434,8 @@ def cache_remember(
     computed = compute()
     try:
         _store(name, computed, file, expire_after, dependencies)
+    except IntegrityError:
+        raise
     except Exception as error:
         warnings.warn(f"Failed to cache value: {error}", CacheWarning, stacklevel=2)
     return computed
@@ -430,25 +460,20 @@ def cache_flush() -> None:
     """
     suffixes = (*_FORMATS, _R_FORMAT)
     folder = cache_dir()
-    if folder.is_dir():
-        for path in folder.iterdir():
-            if path.is_file() and path.suffix in suffixes:
-                path.unlink()
-    with db.connect() as connection:
-        custom = [
-            row["file_path"]
-            for row in connection.execute(
-                "SELECT file_path FROM cache WHERE file_path IS NOT NULL AND file_path != ''"
-            )
-        ]
-        if custom:
-            root = project_root()
-            for stored in custom:
-                path = in_root(str(stored), root)
-                if path.suffix.lower() in suffixes and path.is_file():
-                    path.unlink()
+    with db.connect(write=True) as connection:
+        paths = (
+            {p for p in folder.iterdir() if p.is_file() and p.suffix in suffixes}
+            if folder.is_dir()
+            else set()
+        )
+        root = project_root()
+        for row in connection.execute("SELECT file_path FROM cache WHERE file_path != ''"):
+            path = in_root(row["file_path"], root)
+            if path.suffix.lower() in suffixes and path.is_file():
+                paths.add(path)
         connection.execute("DELETE FROM cache")
-    _depends.forget()
+        connection.execute("DELETE FROM meta WHERE key GLOB ?", (_depends.META_PREFIX + "*",))
+        _delete_files(paths, "cache_flush()")
 
 
 def cache_list() -> pd.DataFrame:

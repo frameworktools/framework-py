@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import quote
 
+from framework._files import recover_files, staged_file, write_text
 from framework.errors import FrameworkError, FrameworkWarning
 
 
@@ -217,7 +218,7 @@ def build_bundle(
     """Build a self-contained folder with checksums and an offline reader."""
     from framework import __version__, _artifacts
     from framework._pages import _stage
-    from framework._paths import ignore_unpublished, never_published
+    from framework._paths import stage_tree
     from framework.storage import _artifact_file
 
     target.mkdir(parents=True, exist_ok=True)
@@ -228,16 +229,11 @@ def build_bundle(
         if not path.exists():
             raise FrameworkError(f"Source not found: {path}")
         name = path.name if path.is_dir() else path.stem
-        if path.is_symlink() or (
-            path.is_dir()
-            and any(
-                p.is_symlink() and not never_published(p.relative_to(path)) for p in path.rglob("*")
-            )
-        ):
+        if path.is_symlink():
             raise FrameworkError("Publish bundles cannot contain symbolic links.")
         if path.is_dir() or path.suffix.lower() in (".html", ".htm", ".qmd", ".ipynb"):
             if path.is_dir() and not (path / "index.html").is_file():
-                shutil.copytree(path, target, dirs_exist_ok=True, ignore=ignore_unpublished)
+                stage_tree(path, target)
                 links = "".join(
                     f'<li><a href="{quote(p.relative_to(target).as_posix())}">'
                     f"{html.escape(p.relative_to(target).as_posix())}</a></li>"
@@ -433,6 +429,51 @@ def _own_site_index(site: Path) -> bool:
     return True
 
 
+def _check_delivery(target: Path, incoming: list[Path], previous: list[str]) -> None:
+    """Validate all replacements and removals before changing a published tree."""
+    from framework._files import check_destinations
+
+    owned = {Path(name) for name in previous if isinstance(name, str)}
+    for relative in owned | set(incoming):
+        if relative.is_absolute() or ".." in relative.parts or not relative.parts:
+            raise FrameworkError(f"Invalid published path: {relative}")
+        path = target
+        for part in relative.parts:
+            path /= part
+            if path.is_symlink():
+                raise FrameworkError(f"The publishing destination has a symbolic link: {path}")
+            if path != target / relative and path.exists() and not path.is_dir():
+                raise FrameworkError(f"File blocks publishing folder: {path}")
+        if path.exists() and (relative not in owned or not path.is_file()):
+            raise FrameworkError(f"Refusing to replace a file not published by Framework: {path}")
+    check_destinations((target / name for name in owned), "publish()")
+
+
+def _install_files(
+    bundle: Path,
+    target: Path,
+    files: list[Path],
+    old_files: list[str],
+    metadata: dict[Path, str],
+) -> None:
+    """Install a complete generation and restore the previous one if a write fails."""
+    incoming = {target / src.relative_to(bundle): src for src in files}
+    obsolete = {target / name for name in old_files} - incoming.keys()
+    with recover_files([*incoming, *obsolete, *metadata]):
+        for path, source in incoming.items():
+            path.parent.mkdir(parents=True, exist_ok=True)
+            with staged_file(path) as temporary:
+                shutil.copy2(source, temporary)
+        for path in obsolete:
+            path.unlink(missing_ok=True)
+            for parent in path.parents:
+                if parent == target or not parent.exists() or any(parent.iterdir()):
+                    break
+                parent.rmdir()
+        for path, text in metadata.items():
+            write_text(path, text)
+
+
 def folder_deliver(bundle: Path, site: Path, base_url: str | None = None) -> dict[str, Any]:
     """Keep immutable snapshots and rebuild a relative-link site index.
 
@@ -460,53 +501,48 @@ def folder_deliver(bundle: Path, site: Path, base_url: str | None = None) -> dic
         raise FrameworkError(
             f"{target} was not published by Framework. Publish with another slug or folder."
         )
+    old_files = [entry.get("path") for entry in (previous or {}).get("files") or []]
+    if not all(isinstance(name, str) for name in old_files):
+        raise FrameworkError("Invalid file path in previous bundle manifest.")
+    if any(Path(name).parts[:1] == ("v",) for name in old_files):
+        raise FrameworkError("A previous manifest names a version archive.")
+    files = [p for p in bundle.rglob("*") if p.is_file()]
+    _check_delivery(
+        target,
+        [p.relative_to(bundle) for p in files],
+        [*old_files, "artifact.json"],
+    )
+    _check_delivery(site, [], ["index.html", "index.json"])
     site.mkdir(parents=True, exist_ok=True)
     versions = target / "v"
     versions.mkdir(parents=True, exist_ok=True)
     version = max((int(p.name) for p in versions.iterdir() if p.name.isdigit()), default=0) + 1
     archive = versions / str(version)
-    shutil.copytree(bundle, archive)
-    root = target.resolve()
-    old_files = [entry.get("path") for entry in (previous or {}).get("files") or []]
-    for relative in [*old_files, "artifact.json"]:
-        if not isinstance(relative, str):
-            continue
-        old = (target / relative).resolve()
-        if (
-            not old.is_relative_to(root)
-            or old == root
-            or old.is_relative_to(root / "v")
-            or not old.is_file()
-        ):
-            continue
-        old.unlink()
-        for folder in old.parents:
-            if folder == root or any(folder.iterdir()):
-                break
-            folder.rmdir()
-    for item in bundle.iterdir():
-        if item.is_dir():
-            shutil.copytree(item, target / item.name, dirs_exist_ok=True)
-        else:
-            shutil.copy2(item, target / item.name)
     entries = []
-    for file in sorted(site.glob("*/artifact.json")):
-        entry = _bundle_manifest(file.parent)
+    for folder in sorted(site.iterdir()):
+        entry = manifest if folder == target else _bundle_manifest(folder)
         if entry is not None:
             entries.append(
                 {key: entry.get(key) for key in ("slug", "title", "kind", "description")}
             )
-    (site / "index.json").write_text(_json(entries), encoding="utf-8")
+
     rows = "".join(
         f'<li><a href="{quote(str(e["slug"]))}/">{html.escape(str(e["title"]))}</a></li>'
         for e in entries
     )
-    (site / "index.html").write_text(
+    index_html = (
         _SITE_INDEX_HEAD
         + "<style>body{font:16px system-ui;max-width:60rem;margin:3rem auto;padding:0 1rem}"
-        "li{margin:1rem 0}</style><h1>Artifacts</h1><ul>" + rows + "</ul></html>",
-        encoding="utf-8",
+        "li{margin:1rem 0}</style><h1>Artifacts</h1><ul>" + rows + "</ul></html>"
     )
+    metadata = {site / "index.json": _json(entries), site / "index.html": index_html}
+    archive.mkdir()
+    try:
+        shutil.copytree(bundle, archive, dirs_exist_ok=True)
+        _install_files(bundle, target, files, old_files, metadata)
+    except BaseException:
+        shutil.rmtree(archive)
+        raise
     url = f"{base_url.rstrip('/')}/{manifest['slug']}/" if base_url else None
     return {
         "driver": "folder",
@@ -553,24 +589,14 @@ def folder_deliver_root(bundle: Path, site: Path, base_url: str | None = None) -
         for path in sorted(bundle.rglob("*"))
         if path.is_file() and path.name != "artifact.json" and not source_copy(path)
     ]
-    root = site.resolve()
-    for relative in previous.get("files") or []:
-        old = (site / str(relative)).resolve()
-        if old.is_relative_to(root) and old != root and old.is_file():
-            old.unlink()
-            for folder in old.parents:
-                if folder == root or any(folder.iterdir()):
-                    break
-                folder.rmdir()
-    written = []
-    for path in files:
-        relative = path.relative_to(bundle)
-        target = site / relative
-        if target.is_symlink():
-            raise FrameworkError(f"The publishing destination has a symbolic link: {target}")
-        target.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(path, target)
-        written.append(relative.as_posix())
+    if record_path.exists() and previous.get("schema") != "framework.site/v1":
+        raise FrameworkError(f"Unrecognized site record: {record_path}")
+    if any(path.relative_to(bundle) == Path(SITE_RECORD) for path in files):
+        raise FrameworkError(f"{SITE_RECORD} is reserved for the site record.")
+    _check_delivery(
+        site, [p.relative_to(bundle) for p in files], [*(previous.get("files") or []), SITE_RECORD]
+    )
+    written = [path.relative_to(bundle).as_posix() for path in files]
     # Versions count per slug: a different artifact in the folder starts again at 1
     same_slug = previous.get("slug") == manifest.get("slug")
     version = int(previous.get("version") or 0) + 1 if same_slug else 1
@@ -581,7 +607,7 @@ def folder_deliver_root(bundle: Path, site: Path, base_url: str | None = None) -
         "created_at": manifest.get("created_at"),
         "files": written,
     }
-    record_path.write_text(_json(record), encoding="utf-8")
+    _install_files(bundle, site, files, previous.get("files") or [], {record_path: _json(record)})
     return {
         "driver": "folder",
         "url": f"{base_url.rstrip('/')}/" if base_url else None,

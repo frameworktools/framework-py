@@ -87,23 +87,22 @@ def _remote(top: Path) -> _Remote | None:
 
 def _stage(source: Path, stage: Path, self_contained: bool) -> None:
     """Copy ``source`` into ``stage`` as a folder whose front page is index.html."""
+    from framework._paths import stage_tree
+
     suffix = source.suffix.lower()
     if source.is_dir():
         if not (source / "index.html").is_file():
             raise FrameworkError(
                 f"A folder published to GitHub Pages needs an index.html at its top: {source}"
             )
-        from framework._paths import ignore_unpublished
-
-        # Repository config and .env secrets never go out with a folder
-        shutil.copytree(source, stage, dirs_exist_ok=True, ignore=ignore_unpublished)
+        stage_tree(source, stage)
         return
     if suffix in (".html", ".htm"):
         shutil.copy2(source, stage / source.name)
         assets = source.with_name(f"{source.stem}_files")
         if assets.is_dir():
             # The supporting folder keeps its name, so relative links still resolve
-            shutil.copytree(assets, stage / assets.name)
+            stage_tree(assets, stage / assets.name)
     elif suffix in (".qmd", ".ipynb"):
         quarto = shutil.which("quarto")
         if quarto is None:
@@ -120,7 +119,7 @@ def _stage(source: Path, stage: Path, self_contained: bool) -> None:
             page = rendered_page(out, source.stem)
             if page is None:
                 raise FrameworkError(f"No single HTML page found to publish from {source}")
-            shutil.copytree(page.parent, stage, dirs_exist_ok=True)
+            stage_tree(page.parent, stage)
     else:
         raise FrameworkError(
             "GitHub Pages publishing takes rendered HTML, a render folder, or a .qmd or "

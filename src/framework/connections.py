@@ -325,6 +325,7 @@ class Connection:
         # "settings" or "call": where read_only came from, for messages
         self._read_only_from = read_only_from
         self._in_transaction = False
+        self._transaction_error: BaseException | None = None
 
     def __getattr__(self, attribute: str) -> Any:
         return getattr(self.raw, attribute)
@@ -517,7 +518,8 @@ def _begin(connection: Connection) -> None:
 def db_transaction(connection: Connection) -> Iterator[Connection]:
     """Commit the block's statements together, or roll all of them back on an error.
 
-    A transaction inside another reuses the outer one::
+    A nested transaction reuses the outer one. A failure in either rolls back both,
+    even when the nested error is caught inside the outer block::
 
         with fw.db_connect("warehouse") as conn, fw.db_transaction(conn):
             conn.cursor().execute("UPDATE ...")
@@ -534,21 +536,32 @@ def db_transaction(connection: Connection) -> Iterator[Connection]:
     """
     _writable_connection(connection, "db_transaction()")
     if connection._in_transaction:
-        yield connection
+        try:
+            yield connection
+        except BaseException as error:
+            # Even if the caller catches this error, the outer block must not
+            # commit the successful prefix of a failed load.
+            connection._transaction_error = error
+            raise
         return
     connection._in_transaction = True
     try:
         _begin(connection)
         yield connection
+        if connection._transaction_error is not None:
+            raise connection._transaction_error
         connection.commit()
-    except Exception as error:
+    except BaseException as error:
         try:
             connection.rollback()
         except Exception as rollback_error:  # pragma: no cover (driver failure)
             raise FrameworkError(f"Failed to roll back transaction: {rollback_error}") from error
+        if not isinstance(error, Exception):
+            raise
         raise FrameworkError(f"Transaction failed and was rolled back: {error}") from error
     finally:
         connection._in_transaction = False
+        connection._transaction_error = None
 
 
 # Files ---------------------------------------------------------------------------------

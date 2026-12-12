@@ -9,14 +9,13 @@ never their hashes, which stay in framework.db. R: ``pull_data_registry()``,
 
 from __future__ import annotations
 
-import json
-from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from framework import _yaml
-from framework.catalog import _pathless_entry, catalog_locate
+from framework._sync_revision import read_lock, write_revision
+from framework.catalog import _pathless_entry, catalog_names, check_catalog_names, set_entry
 from framework.errors import FrameworkError
+from framework.settings import Section, edit_section
 from framework.spec.check import DATA_FIELDS, data_registry_problems
 
 _LOCK = ".framework/data.lock.json"
@@ -28,19 +27,25 @@ _PATH = "/api/v1/projects/data"
 
 def _entries(catalog: Any, prefix: str = "") -> dict[str, dict[str, Any]]:
     """Every entry in a settings data section, by dot-notation name, as data_list() finds
-    them: nested, mixed, and flat keys, and path shorthands. Entries without a path are
-    left out."""
+    them: nested, mixed, and flat keys, and path shorthands."""
     found: dict[str, dict[str, Any]] = {}
     if not isinstance(catalog, dict):
         return found
     for key, item in catalog.items():
         name = f"{prefix}.{key}" if prefix else str(key)
+        if name in found:
+            raise FrameworkError(f"Duplicate local data entry '{name}'.")
         if isinstance(item, str):
             found[name] = {"path": item}
         elif isinstance(item, dict) and "path" in item:
             found[name] = dict(item)
         elif isinstance(item, dict) and not _pathless_entry(item):
-            found.update(_entries(item, name))
+            children = _entries(item, name)
+            if duplicate := found.keys() & children.keys():
+                raise FrameworkError(f"Duplicate local data entry '{min(duplicate)}'.")
+            found.update(children)
+        else:
+            raise FrameworkError(f"Invalid local data entry '{name}'. Expected a path.")
     return found
 
 
@@ -104,122 +109,44 @@ def _names(rows: list[dict[str, Any]]) -> str:
     return ", ".join(str(r.get("name")) for r in rows)
 
 
-def _location(root: Path) -> tuple[Path, list[str], Any]:
-    """The file that holds the data section, the keys to it there, and the catalog.
-
-    Inline (under ``default:`` when the file has environments) or in a split file such as
-    ``settings/data.yml``. Empty keys mean the split file holds the catalog itself.
-    """
+def _catalog(root: Path, *, create_split: bool = False) -> Section:
     from framework.project import _settings_in
 
-    settings_file = _settings_in(root)
-    if settings_file is None:
+    main = _settings_in(root)
+    if main is None:
         raise FrameworkError(f"Not a Framework project (no settings.yml): {root}")
-    raw = _yaml.read(settings_file) or {}
-    raw = raw if isinstance(raw, dict) else {}
-    environments = isinstance(raw.get("default"), dict)
-    config = raw["default"] if environments else raw
-    source = config.get("data")
-    if isinstance(source, str):
-        path = Path(source).expanduser()
-        file = path if path.is_absolute() else root / path
-        content = _yaml.read(file) if file.is_file() else None
-        if (
-            isinstance(content, dict)
-            and isinstance(content.get("default"), dict)
-            and ("data" in content["default"])
-        ):
-            return file, ["default", "data"], content["default"]["data"]
-        if isinstance(content, dict) and "data" in content:
-            return file, ["data"], content["data"]
-        if isinstance(content, dict) and content:
-            return file, [], content
-        return file, ["data"], {}
-    keys = ["default", "data"] if environments else ["data"]
-    return settings_file, keys, source if isinstance(source, dict) else {}
+    return edit_section(main, "data", create_split=create_split)
 
 
-def _local(root: Path) -> dict[str, dict[str, Any]]:
-    """The project's entries as registry rows, by name."""
-    try:
-        catalog = _location(root)[2]
-    except Exception:
-        return {}
-    return {name: _row(name, entry) for name, entry in _entries(catalog).items()}
+def _local(root: Path, *, create_split: bool = False) -> dict[str, dict[str, Any]]:
+    """A malformed catalog must never be pushed as an empty catalog."""
+    catalog = _catalog(root, create_split=create_split).values
+    entries = _entries(catalog)
+    check_catalog_names(entries)
+    for name, entry in entries.items():
+        if not isinstance(entry.get("path"), str) or not entry["path"]:
+            raise FrameworkError(f"Missing path for local data entry '{name}'.")
+        for flag in ("locked", "private"):
+            if entry.get(flag) is not None and not isinstance(entry[flag], bool):
+                raise FrameworkError(f"Expected true or false for {name}.{flag}.")
+        if entry.get("stata_names") and not isinstance(entry["stata_names"], dict):
+            raise FrameworkError(f"Expected a mapping for {name}.stata_names.")
+    return {name: _row(name, entry) for name, entry in entries.items()}
 
 
 def _write(root: Path, rows: list[dict[str, Any]]) -> None:
-    """Write Cloud's rows into the settings' data section, each where its entry already is
-    (nested, mixed, or flat keys), else nested by name. Fields that don't travel stay. The
-    file is edited in place, so its comments and layout are kept."""
-    file, keys, _ = _location(root)
-
-    def apply(catalog: Any) -> None:
-        for row in rows:
-            found = catalog_locate(row["name"], catalog)
-            if found is not None:
-                holder, key = found
-            else:
-                holder = catalog
-                *groups, key = row["name"].split(".")
-                for part in groups:
-                    if not isinstance(holder.get(part), dict):
-                        holder[part] = {}
-                    holder = holder[part]
-            before = holder.get(key)
-            if not isinstance(before, dict):
-                holder[key] = before = {}
-            for field in DATA_FIELDS:
-                value = row.get(field)
-                if field == "locked" and not value:
-                    value = None
-                if value is None:
-                    before.pop(field, None)
-                else:
-                    before[field] = value
-
-    def change(content: Any) -> Any:
-        content = content if isinstance(content, dict) else {}
-        if not keys:
-            apply(content)
-            return {"data": content}
-        node = content
-        for key in keys[:-1]:
-            if not isinstance(node.get(key), dict):
-                node[key] = {}
-            node = node[key]
-        if not isinstance(node.get(keys[-1]), dict):
-            node[keys[-1]] = {}
-        apply(node[keys[-1]])
-        return content
-
-    if file.is_file():
-        _yaml.update(file, change)
-    else:
-        _yaml.write(file, change({}))
+    section = _catalog(root, create_split=True)
+    catalog = section.values
+    check_catalog_names([*catalog_names(catalog), *(r["name"] for r in rows)])
+    for row in rows:
+        fields = {key: row[key] for key in DATA_FIELDS if row.get(key) is not None}
+        if not fields.get("locked"):
+            fields.pop("locked", None)
+        set_entry(catalog, row["name"], fields, drop=DATA_FIELDS)
+    section.save()
 
 
 # The lock and the connection -------------------------------------------------------------
-
-
-def _lock_read(root: Path) -> dict[str, Any]:
-    try:
-        data = json.loads((root / _LOCK).read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return {}
-    return data if isinstance(data, dict) else {}
-
-
-def _lock_write(root: Path, revision: str, server: str) -> None:
-    path = root / _LOCK
-    path.parent.mkdir(parents=True, exist_ok=True)
-    data = {
-        "schema": 1,
-        "revision": revision,
-        "server": server,
-        "updated_at": datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
-    }
-    path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
 
 
 def _connection(root: Path) -> tuple[str, str]:
@@ -278,7 +205,19 @@ def _call(
             f"Framework Cloud answered with an error ({status}): "
             f"{reason or 'no message'}. Nothing changed."
         ) from error
-    return reply if isinstance(reply, dict) else {}
+    if (
+        not isinstance(reply, dict)
+        or not reply.get("revision")
+        or not (
+            isinstance(reply.get("entries"), list)
+            if method == "GET"
+            else isinstance(reply.get("changes"), dict)
+        )
+    ):
+        raise CloudError(
+            "Cloud sent an incomplete data response. Pull again to verify the registry."
+        )
+    return reply
 
 
 def _project_name(root: Path) -> str:
@@ -296,13 +235,15 @@ def _pull_plan(
     """What pulling the registry would change. ``fn`` is the call the overwrite advice names."""
     registry = _call(token, server)
     revision = str(registry.get("revision") or "")
-    local = _local(root)
+    local = _local(root, create_split=True)
     cloud: dict[str, dict[str, Any]] = {}
     for r in registry.get("entries") or []:
         if not isinstance(r, dict) or not isinstance(r.get("name"), str) or not r["name"]:
             raise FrameworkError(
                 "Framework Cloud sent a data entry without a name. Nothing changed."
             )
+        if r["name"] in cloud:
+            raise FrameworkError(f"Cloud sent duplicate data entries for {r['name']}.")
         cloud[r["name"]] = r
     # Entries become settings and file paths here: check them as spec_check() does
     problems = data_registry_problems(
@@ -315,6 +256,7 @@ def _pull_plan(
         raise FrameworkError(
             f"Framework Cloud sent an invalid data registry: {problems[0]}. Nothing changed."
         )
+    check_catalog_names([*local, *cloud])
     added = [cloud[n] for n in cloud if n not in local]
     differ = [n for n in cloud if n in local and not _same(local[n], cloud[n])]
     kept_local = [n for n in local if n not in cloud]
@@ -336,6 +278,7 @@ def _pull_plan(
         "quiet": not lines,
         "pending": bool(rows),
         "rows": rows,
+        "local": local,
         "entries": {
             "added": [str(r["name"]) for r in added],
             "changed": differ if overwrite else [],
@@ -351,8 +294,10 @@ def _pull_apply(root: Path, plan: dict[str, Any], server: str) -> None:
 
     rows = plan["rows"]
     if rows:
+        if _local(root, create_split=True) != plan["local"]:
+            raise FrameworkError("Data registry changed after preview. Run the pull again.")
         _write(root, rows)
-    _lock_write(root, plan["revision"], server)
+    write_revision(root / _LOCK, plan["revision"], server)
     if rows:
         inform(
             f"✓ Data registry: {len(rows)} {'entry' if len(rows) == 1 else 'entries'} "
@@ -375,16 +320,19 @@ def _push_plan(
 
     local = _local(root)
     # The base revision for a project that never pulled its registry
-    base = _lock_read(root).get("revision")
+    base = read_lock(root / _LOCK, server).get("revision")
     if base is None:
         base = _call(token, server).get("revision")
 
     def send(dry: bool) -> dict[str, Any]:
+        if not dry and _local(root) != local:
+            raise FrameworkError("Data registry changed after preview. Run the push again.")
         body = {
-            "base_revision": base,
+            # Force can override the old lock, never a change made after preview.
+            "base_revision": base if dry else preview["revision"],
             "entries": list(local.values()),
             "remove": remove,
-            "force": force,
+            "force": force and dry,
             "dry_run": dry,
         }
         try:
@@ -443,7 +391,7 @@ def _push_apply(root: Path, plan: dict[str, Any], server: str) -> dict[str, Any]
 
     reply = plan["send"](False)
     revision = str(reply.get("revision") or "")
-    _lock_write(root, revision, server)
+    write_revision(root / _LOCK, revision, server)
     done = reply.get("changes") or plan["changes"]
     if reply.get("applied"):
         parts = [
@@ -524,7 +472,7 @@ def pull_data_registry(
     if dry_run:
         return result
     if not plan["pending"]:
-        _lock_write(root, revision, server)
+        write_revision(root / _LOCK, revision, server)
         return result
     if not _ask("Apply these changes?", confirm, "pull_data_registry"):
         inform("Nothing changed.")
@@ -562,7 +510,7 @@ def push_data_registry(
         remove: Remove entries from Cloud's registry that this project does not have.
         force: Push even when Cloud's registry changed since the last pull.
         confirm: True pushes without asking; False cancels. None asks in a console.
-        dry_run: List the changes and send nothing.
+        dry_run: Send the preview request without saving changes.
 
     Returns:
         A dict: ``revision``, ``changes`` (Cloud's ``added``, ``changed``, ``removed``, and

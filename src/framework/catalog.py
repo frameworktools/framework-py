@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import datetime as dt
 import re
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
@@ -20,7 +21,7 @@ from typing import Any
 import pandas as pd
 
 from framework._paths import has_private_segment
-from framework.errors import DataNotFoundError
+from framework.errors import DataNotFoundError, FrameworkError
 from framework.project import find_settings_file
 from framework.settings import settings_read
 
@@ -134,7 +135,7 @@ def _build(
     return DataInfo(
         path=full,
         type=str(fields["type"]),
-        delimiter=fields["delimiter"],
+        delimiter="tab" if fields["type"] == "tsv" else fields["delimiter"],
         locked=bool(fields["locked"]),
         private=bool(fields["private"]),
         description=fields["description"] or None,
@@ -200,6 +201,39 @@ def catalog_locate(name: str, data: Any) -> tuple[dict[str, Any], str] | None:
         return None
 
     return search(data, 0)
+
+
+def check_catalog_names(names: Iterable[str]) -> None:
+    """A name cannot be both a dataset and a group containing another dataset."""
+    unique = set(names)
+    for name in sorted(unique):
+        parts = name.split(".")
+        for end in range(1, len(parts)):
+            parent = ".".join(parts[:end])
+            if parent in unique:
+                raise FrameworkError(f"Catalog name conflict between '{parent}' and '{name}'.")
+
+
+def set_entry(
+    catalog: dict[str, Any], name: str, fields: dict[str, Any], drop: Sequence[str] = ()
+) -> bool:
+    """Update nested, flat or shorthand entries, preserving unrelated fields."""
+    existing = catalog_locate(name, catalog)
+    if existing is not None:
+        holder, key = existing
+    else:
+        holder = catalog
+        *groups, key = name.split(".")
+        for part in groups:
+            holder = holder.setdefault(part, {})
+    old = holder.get(key)
+    if not isinstance(old, dict):
+        holder[key] = old = {"path": old} if isinstance(old, str) else {}
+    for attribute in drop:
+        if attribute not in fields:
+            old.pop(attribute, None)
+    old.update(fields)
+    return existing is not None
 
 
 def _lookup(name: str, data: Any) -> Any:

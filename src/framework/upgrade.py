@@ -20,8 +20,10 @@ from typing import Any
 import pandas as pd
 
 from framework import _yaml
+from framework._files import write_text
 from framework._log import inform, show_messages
 from framework.errors import FrameworkError
+from framework.settings import Section, _is_file_reference, _resolve_split_files, edit_section
 
 REGENERATE = "<!-- @framework:regenerate -->"
 _CONNECTION_KEYS = ("databases", "storage_buckets", "default_database", "default_storage_bucket")
@@ -75,6 +77,20 @@ class _Plan:
         path = self.root / relative
         return path.read_text(encoding="utf-8") if path.is_file() else None
 
+    def relative(self, path: Path) -> str:
+        resolved = path.resolve()
+        if not resolved.is_relative_to(self.root):
+            raise FrameworkError(f"Upgrade cannot edit a file outside the project: {path}")
+        return resolved.relative_to(self.root).as_posix()
+
+    def read_path(self, path: Path) -> str | None:
+        if not path.resolve().is_relative_to(self.root):
+            return path.read_text(encoding="utf-8") if path.is_file() else None
+        return self.read(self.relative(path))
+
+    def edit(self, key: str) -> Section:
+        return edit_section(self.root / self.main, key, read=self.read_path)
+
     def write(self, step: str, relative: str, text: str | None, change: str) -> bool:
         """Plan writing ``text`` to a file (None removes it)."""
         if text is not None and self.read(relative) == text:
@@ -120,7 +136,7 @@ def _section(raw: Any) -> dict[str, Any]:
 
 
 def _split_file(value: Any) -> str | None:
-    if isinstance(value, str) and re.search(r"\.ya?ml$", value, re.IGNORECASE):
+    if isinstance(value, str) and _is_file_reference(value):
         return value.removeprefix("./")
     return None
 
@@ -131,21 +147,15 @@ def _settings_raw(plan: _Plan) -> dict[str, Any]:
     from framework.settings import _lift_connections
 
     section = dict(_section(plan.yaml(plan.main)))
-    for key in list(section):
-        relative = _split_file(section[key])
-        if relative is None:
-            continue
-        split = plan.yaml(relative)
-        if split is None:
-            del section[key]
-            continue
-        if isinstance(split, dict) and key in split:
-            section[key] = split[key]
-            for other, value in split.items():
-                if other != key and section.get(other) is None:
-                    section[other] = value
-        else:
-            section[key] = split
+    _resolve_split_files(
+        section,
+        "default",
+        plan.root / plan.main,
+        (),
+        plan.root,
+        frozenset(section),
+        planned=plan.read_path,
+    )
     return _lift_connections(section)
 
 
@@ -230,9 +240,19 @@ def _step_settings(plan: _Plan, add_language: bool) -> None:
             f"add tools (quarto: {str(tools['quarto']).lower()}, uv: {str(tools['uv']).lower()})"
         )
     sensitive = settings_sensitive(settings) or to_sensitive
-    security = section.get("security")
+    security = settings.get("security")
     flag = security.get("sensitive") if isinstance(security, dict) else None
-    if to_sensitive and flag is False:
+    if _is_file_reference(section.get("security")):
+        if flag is None or (sensitive and flag is False):
+            security_section = plan.edit("security")
+            security_section.values["sensitive"] = sensitive
+            plan.write(
+                "settings",
+                plan.relative(security_section.path),
+                _yaml.round_trip_dump(security_section.document),
+                f"set security.sensitive: {str(sensitive).lower()}",
+            )
+    elif sensitive and flag is False and (to_sensitive or plan.type is not None):
         block = dict(security) if isinstance(security, dict) else {}
         block["sensitive"] = True
         plan.pending[plan.main] = _set_in_main(plan, "security", block)
@@ -356,29 +376,10 @@ def _private_directories(plan: _Plan) -> None:
     }
     if not wanted:
         return
-    relative = _split_file(_section(plan.yaml(plan.main)).get("directories"))
-    if relative is not None:
-        wrapped = isinstance(plan.yaml(relative), dict) and "directories" in plan.yaml(relative)
-
-        def change_split(data: Any) -> Any:
-            data = data if data is not None else {}
-            target = data.setdefault("directories", {}) if wrapped else data
-            target.update(wanted)
-            return data
-
-        text = _yaml.update_text(plan.read(relative) or "", change_split)
-    else:
-        relative = plan.main
-
-        def change_main(data: Any) -> Any:
-            data = data if data is not None else {}
-            target = data["default"] if _scoped(data) else data
-            if not isinstance(target.get("directories"), dict):
-                target["directories"] = {}
-            target["directories"].update(wanted)
-            return data
-
-        text = _yaml.update_text(plan.read(relative) or "", change_main)
+    section = plan.edit("directories")
+    section.values.update(wanted)
+    relative = plan.relative(section.path)
+    text = _yaml.round_trip_dump(section.document)
     plan.write(
         "settings",
         relative,
@@ -752,6 +753,7 @@ def _step_connections(plan: _Plan) -> None:
     default = migrated.get("default_database")
     shown = f", default_database: {default}" if default else ""
     change = f"rewrite in the current layout: {len(migrated['databases'])} database(s){shown}"
+    relative = plan.relative(plan.root / relative)
     plan.write("connections", relative, text, change)
     _secret_note(plan, {"connections": _migrate_connections(raw)}, relative)
 
@@ -808,23 +810,10 @@ def _pointer(text: str | None) -> bool:
 
 def _set_ai_setting(plan: _Plan, key: str, value: Any) -> None:
     """Set ``ai.<key>`` where the ai section lives: its split file, or the main file."""
-    relative = _split_file(_section(plan.yaml(plan.main)).get("ai"))
-    if relative is not None:
-        wrapped = isinstance(plan.yaml(relative), dict) and "ai" in plan.yaml(relative)
-
-        def change(data: Any) -> Any:
-            data = data if data is not None else {}
-            target = data.setdefault("ai", {}) if wrapped else data
-            target[key] = value
-            return data
-
-        text = _yaml.update_text(plan.read(relative) or "", change)
-    else:
-        relative = plan.main
-        current = _section(plan.yaml(plan.main)).get("ai")
-        block = dict(current) if isinstance(current, dict) else {}
-        block[key] = value
-        text = _set_in_main(plan, "ai", block)
+    section = plan.edit("ai")
+    section.values[key] = value
+    relative = plan.relative(section.path)
+    text = _yaml.round_trip_dump(section.document)
     plan.write("ai", relative, text, f"set ai.{key}: {value}")
 
 
@@ -1520,6 +1509,10 @@ def upgrade(
         built = error
     _step_spec(plan, built)
 
+    from framework._private import settings_sensitive
+
+    if settings_sensitive(plan.before) and not settings_sensitive(_settings_raw(plan)):
+        raise FrameworkError("Upgrade would disable sensitive-data protections. Nothing changed.")
     actions = pd.DataFrame(plan.actions, columns=["step", "path", "change"])
     _print(plan, actions, dry_run, path)
     result = UpgradeResult(actions, plan.notes)
@@ -1536,7 +1529,7 @@ def upgrade(
             target.unlink(missing_ok=True)
         else:
             target.parent.mkdir(parents=True, exist_ok=True)
-            target.write_text(text, encoding="utf-8")
+            write_text(target, text)
     declined = [path for install in plan.skills for path in install()]
     if declined:
         # A declined install was never added or updated: say so, in the result too
