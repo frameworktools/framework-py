@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import re
+import shutil
 from pathlib import Path
 from typing import Any
 
+from framework.errors import FrameworkError
 from framework.project import project_root
 
 # A folder named like private, confidential, or sensitive (outputs_private and
@@ -29,9 +31,27 @@ def never_published(relative: str | Path) -> bool:
     return any(never_published_name(part) for part in Path(relative).parts)
 
 
-def ignore_unpublished(folder: str, names: list[str]) -> list[str]:
-    """``shutil.copytree(ignore=...)`` for ``never_published_name()``."""
-    return [name for name in names if never_published_name(name)]
+def publish_files(folder: Path, recursive: bool = True) -> list[Path]:
+    """Use the same selection for privacy checks, staging, zipping and uploads."""
+    if folder.is_symlink():
+        raise FrameworkError("Publish bundles cannot contain symbolic links.")
+    found = folder.rglob("*") if recursive else folder.iterdir()
+    files = []
+    for path in found:
+        if never_published(path.relative_to(folder)):
+            continue
+        if path.is_symlink():
+            raise FrameworkError("Publish bundles cannot contain symbolic links.")
+        if path.is_file():
+            files.append(path)
+    return sorted(files)
+
+
+def stage_tree(folder: Path, target: Path) -> None:
+    for path in publish_files(folder):
+        destination = target / path.relative_to(folder)
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(path, destination)
 
 
 def relative_to_root(path: Path, root: Path) -> str:

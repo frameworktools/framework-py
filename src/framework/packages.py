@@ -8,7 +8,6 @@ pip in the current Python environment. Locking needs uv.
 
 from __future__ import annotations
 
-import json
 import re
 import shutil
 import subprocess
@@ -20,12 +19,13 @@ from pathlib import Path
 from typing import Any
 
 import pandas as pd
+import tomlkit
+from packaging.requirements import Requirement
 
+from framework._files import write_text
 from framework._log import inform, show_messages
 from framework.errors import FrameworkError
 from framework.project import project_root
-
-_NAME = re.compile(r"^\s*([A-Za-z0-9][A-Za-z0-9._-]*)")
 
 
 def _run(args: list[str], root: Path) -> int:
@@ -61,10 +61,7 @@ def _dependencies(root: Path) -> list[str]:
 
 
 def _package_name(requirement: str) -> str:
-    match = _NAME.match(requirement)
-    if match is None:
-        raise ValueError(f"Not a package requirement: {requirement!r}")
-    return match.group(1)
+    return Requirement(requirement).name
 
 
 def _normalize(name: str) -> str:
@@ -96,33 +93,27 @@ def _check(status: int, what: str) -> None:
         raise FrameworkError(f"{what} failed (exit status {status})")
 
 
-def _add_to_pyproject(path: Path, requirement: str) -> bool:
-    """Add a requirement to ``[project] dependencies`` without uv. Returns whether it changed.
-
-    The file is edited as text so comments and layout stay as they are.
-    """
-    text = path.read_text(encoding="utf-8")
-    name = _normalize(_package_name(requirement))
-    if any(_normalize(_package_name(d)) == name for d in _dependencies(path.parent)):
-        return False
-    project = re.search(r"(?ms)^\[project\]\s*$(.*?)(?=^\[|\Z)", text)
-    block = re.search(r"(?ms)^dependencies\s*=\s*\[(.*?)\]", project.group(1)) if project else None
-    if project is None or block is None:
+def _add_to_pyproject(path: Path, requirement: str, *, replace: bool = False) -> bool:
+    """Edit only project.dependencies and retain TOML layout, comments and extras."""
+    document = tomlkit.parse(path.read_text(encoding="utf-8"))
+    project = document.get("project")
+    if not isinstance(project, dict) or not isinstance(project.get("dependencies"), list):
         raise FrameworkError(
-            "Could not find the dependencies list under [project] in pyproject.toml. "
-            f"Add {requirement!r} there yourself, or install uv."
+            "Could not find the dependencies list under [project] in pyproject.toml."
         )
-    start = project.start(1) + block.start(1)
-    end = project.start(1) + block.end(1)
-    items = block.group(1)
-    entry = json.dumps(requirement)
-    if items.strip():
-        body = items.rstrip()
-        separator = "" if body.endswith(",") else ","
-        updated = f"{body}{separator}\n    {entry},\n"
+    dependencies = project["dependencies"]
+    key = _normalize(_package_name(requirement))
+    for index, old in enumerate(dependencies):
+        if _normalize(_package_name(old)) == key:
+            if not replace or old == requirement:
+                return False
+            dependencies[index] = requirement
+            break
     else:
-        updated = f"\n    {entry},\n"
-    path.write_text(text[:start] + updated + text[end:], encoding="utf-8")
+        dependencies.append(requirement)
+    text = tomlkit.dumps(document)
+    tomllib.loads(text)
+    write_text(path, text)
     return True
 
 

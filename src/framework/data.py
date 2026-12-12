@@ -24,12 +24,20 @@ from typing import Any
 
 import pandas as pd
 
-from framework import _csv, _tabular, _yaml, db
+from framework import _csv, _tabular, db
+from framework._files import install_file, prepare_file
 from framework._identifiers import warn_identifiers
 from framework._log import inform
 from framework._paths import in_root, relative_to_root
 from framework._private import is_private_data, note_private_read
-from framework.catalog import DataInfo, catalog_locate, catalog_names, data_info
+from framework.catalog import (
+    DataInfo,
+    catalog_locate,
+    catalog_names,
+    check_catalog_names,
+    data_info,
+    set_entry,
+)
 from framework.errors import (
     DataChangedWarning,
     DataNotFoundError,
@@ -41,7 +49,7 @@ from framework.errors import (
 )
 from framework.integrity import file_hash
 from framework.project import find_settings_file, project_root
-from framework.settings import settings_read
+from framework.settings import Section, edit_section, settings_read
 
 DELIMITERS = {"comma": ",", "tab": "\t", "semicolon": ";", "space": " "}
 
@@ -588,53 +596,41 @@ class LockedData:
     source: str  # "catalog" or "record"
 
 
-def _same_file(a: Path, b: Path) -> bool:
-    """Whether two paths name the same file. Case is ignored on macOS and Windows."""
-    left, right = os.path.normpath(a.resolve()), os.path.normpath(b.resolve())
-    if sys.platform in ("darwin", "win32"):
-        return left.lower() == right.lower()
-    return left == right
+def file_key(path: Path) -> str:
+    """Compare resolved paths case-insensitively on macOS and Windows."""
+    resolved = os.path.normpath(path.resolve())
+    return resolved.lower() if sys.platform in ("darwin", "win32") else resolved
+
+
+def data_locks() -> list[LockedData]:
+    """Read locks once for an entire batch. Catalog flags override same-name records."""
+    found = find_settings_file()
+    if found is None:
+        return []
+    root = found.parent
+    data = settings_read(found).get("data")
+    names = catalog_names(data)
+    locks = []
+    for name in names:
+        located = catalog_locate(name, data)
+        entry = located[0][located[1]] if located else None
+        if isinstance(entry, dict) and entry.get("locked") is True:
+            path = entry.get("path")
+            if isinstance(path, str) and path:
+                locks.append(LockedData(name, in_root(path, root), "catalog"))
+    catalog_keys = set(names)
+    for name, path in db.locked_data_records(root):
+        if name not in catalog_keys:
+            locks.append(LockedData(name, in_root(path, root), "record"))
+    return [lock for lock in locks if lock.file.is_file()]
 
 
 def locked_data_at(file_path: str | Path, name: str | None = None) -> LockedData | None:
-    """The locked data a write to ``file_path`` would change, or None, as in R.
-
-    Locked data is a catalog entry with ``locked: true``, or a framework.db record saved
-    locked (``data_save()`` to a path has no catalog entry). An entry counts when its file
-    exists and is ``file_path``, or when its name is ``name``, since a save by name
-    repoints the entry. A catalog entry's flag wins over its record, so ``locked: false``
-    in the settings unlocks it.
-    """
-    try:
-        root = project_root()
-        data = settings_read().get("data")
-    except FrameworkError:
-        return None
-    target = Path(file_path)
-
-    def hit(entry_name: str, entry_path: Any) -> Path | None:
-        if not isinstance(entry_path, str) or not entry_path:
-            return None
-        file = Path(entry_path) if Path(entry_path).is_absolute() else root / entry_path
-        if file.is_file() and (entry_name == name or _same_file(file, target)):
-            return file
-        return None
-
-    names = catalog_names(data)
-    for entry_name in names:
-        located = catalog_locate(entry_name, data)
-        entry = located[0][located[1]] if located else None
-        if isinstance(entry, dict) and entry.get("locked") is True:
-            file = hit(entry_name, entry.get("path"))
-            if file is not None:
-                return LockedData(entry_name, file, "catalog")
-    for record_name, record_path in db.locked_data_records(root):
-        if record_name in names:
-            continue
-        file = hit(record_name, record_path)
-        if file is not None:
-            return LockedData(record_name, file, "record")
-    return None
+    """A write cannot replace a locked file or repoint a locked catalog name."""
+    target = file_key(Path(file_path))
+    return next(
+        (lock for lock in data_locks() if lock.name == name or file_key(lock.file) == target), None
+    )
 
 
 def locked_message(caller: str, held: LockedData, advice: str) -> str:
@@ -715,6 +711,16 @@ def data_save(
     if not isinstance(data, pd.DataFrame):
         raise FrameworkError("data_save() needs a pandas DataFrame")
     target, file_type, name, entry = _save_target(path, type)
+    held = locked_data_at(target, name=name)
+    if name is None and held is not None and held.source == "catalog":
+        # Resolve the entry directly. Its name may itself end in a file extension.
+        name = held.name
+        entry = data_info(name)
+        file_type = "csv" if entry.type == "tsv" else entry.type
+        if type is not None and type.lower() != file_type:
+            raise FrameworkError(f"'{name}' is a {entry.type} file in the data catalog.")
+    elif name is not None and entry is None:
+        check_catalog_names([*catalog_names(settings_read().get("data")), name])
     if entry is not None and entry.delimiter is not None and file_type == "csv":
         if delimiter is not None and _delimiter_name(delimiter) != entry.delimiter:
             raise FrameworkError(
@@ -755,53 +761,64 @@ def data_save(
         else:
             data.to_parquet(destination, index=False)
 
-    # Locked data stays unchanged unless unlock=True: reads raise when a locked file
-    # changed. The new contents go to a temporary file first, so a refused save leaves
-    # the locked file as it was. The same contents pass.
-    held = locked_data_at(target, name=name)
-    if held is not None:
-        same = False
-        if _same_file(held.file, target):
-            temporary = folder / f".fw-save-{os.getpid()}{target.suffix}"
-            try:
-                write(temporary)
-                same = file_hash(temporary) == file_hash(target)
-            finally:
-                temporary.unlink(missing_ok=True)
-        if not same and not unlock:
-            raise IntegrityError(
-                locked_message(
-                    "data_save()",
-                    held,
-                    "Save the data under another name, or pass unlock=True to replace it.\n"
-                    "The new file is then unlocked. Add locked=True to keep it locked.",
-                )
-            )
-        if not same:
-            inform(f"Replacing locked data '{held.name}' (unlock=True).")
-    # Without ``locked``, locked data saved with the same contents stays locked, and
-    # unlock=True saves it unlocked. Everything else is saved unlocked.
-    if locked is None:
-        locked = held is not None and not unlock
-    write(target)
     root = project_root()
     relative = relative_to_root(target, root)
-    inform(f"Data saved to: {relative}")
-    warn_identifiers(data.columns, target, root)
-    # A file path is recorded from the project root, however it was given, so an
-    # absolute path and the same path from the root share one record.
     key = name or relative
+    if locked is None:
+        locked = held is not None and not unlock
+    stored_delimiter = delimiter if file_type == "csv" else None
+    catalog: Section | None = None
+    if name is not None and (entry is None or entry.locked != locked):
+        fields: dict[str, Any] = {"locked": True} if locked else {}
+        if entry is None:
+            fields.update(path=relative, type=file_type)
+            if stored_delimiter is not None:
+                fields["delimiter"] = stored_delimiter
+        catalog, _ = _prepare_entry(name, fields, drop=("locked",))
 
-    digest = file_hash(target)
-    db.set_data_record(
-        key,
-        path=relative,
-        type=file_type,
-        delimiter=delimiter if file_type == "csv" else None,
-        locked=locked,
-        hash=digest,
-        root=root,
-    )
+    # Serialize before acquiring the write lock. Update the file, catalog and
+    # database together so an exception cannot leave the old hash on new bytes.
+    warn_identifiers(data.columns, target, root)
+    files = (target.resolve(),) if catalog is None else (target.resolve(), catalog.path.resolve())
+    with prepare_file(target) as temporary:
+        write(temporary)
+        digest = file_hash(temporary)
+        with db.connect(root, write=True, files=files) as connection:
+            current = locked_data_at(target, name=name)
+            if (
+                current is not None
+                and not unlock
+                and (file_key(current.file) != file_key(target) or digest != file_hash(target))
+            ):
+                raise IntegrityError(
+                    locked_message(
+                        "data_save()",
+                        current,
+                        "Save the data under another name, or pass unlock=True to replace it.\n"
+                        "The new file is then unlocked. Add locked=True to keep it locked.",
+                    )
+                )
+            if current != held:
+                raise IntegrityError("Data lock changed while saving. Retry the save.")
+            install_file(temporary, target)
+            if catalog is not None:
+                catalog.save()
+            db.set_data_record(
+                key,
+                path=relative,
+                type=file_type,
+                delimiter=stored_delimiter,
+                locked=locked,
+                hash=digest,
+                connection=connection,
+            )
+            if name is not None and unlock:
+                # A previous path-only save may have its own lock on the same file.
+                connection.execute(
+                    "UPDATE data SET hash=?, locked=?, updated_at=? WHERE name=? AND path=?",
+                    (digest, int(locked), db.timestamp(), relative, relative),
+                )
+    inform(f"Data saved to: {relative}")
     inform(f"Database updated: {key}")
 
     # Mirror the digest to the project's cloud ledger in live mode only;
@@ -809,30 +826,6 @@ def data_save(
     from framework.cloud import ledger_push_quietly
 
     ledger_push_quietly(key, digest, target)
-
-    if name is not None and entry is not None:
-        # The entry already names this file. Only its lock can change, so the
-        # catalog's flag agrees with framework.db; everything else is left as it is.
-        if entry.locked != locked:
-            try:
-                _catalog_set(name, {"locked": True} if locked else {}, drop=("locked",))
-                inform(f"Data catalog entry {'locked' if locked else 'unlocked'}: {name}")
-            except FrameworkError as error:
-                warnings.warn(
-                    f"File saved but could not update the lock in the data catalog for "
-                    f"'{name}': {error}",
-                    FrameworkWarning,
-                    stacklevel=2,
-                )
-    elif name is not None:
-        try:
-            data_add(target, name=name, type=file_type, delimiter=delimiter, locked=locked)
-        except FrameworkError as error:
-            warnings.warn(
-                f"File saved but could not update data catalog for '{name}': {error}",
-                FrameworkWarning,
-                stacklevel=2,
-            )
     return data
 
 
@@ -858,8 +851,10 @@ def _derive_name(file_path: Path, config: dict[str, Any], root: Path) -> str:
     return file_path.stem
 
 
-def _catalog_set(name: str, entry: dict[str, Any], drop: Sequence[str] = ()) -> bool:
-    """Write one catalog entry into settings.yml or the split file that holds ``data``.
+def _prepare_entry(
+    name: str, entry: dict[str, Any], drop: Sequence[str] = ()
+) -> tuple[Section, bool]:
+    """Prepare one catalog entry into settings.yml or the split file that holds ``data``.
 
     An existing entry is updated, not replaced: the fields in ``entry`` are set, the
     fields in ``drop`` that ``entry`` leaves out are removed, and every other field (a
@@ -867,69 +862,16 @@ def _catalog_set(name: str, entry: dict[str, Any], drop: Sequence[str] = ()) -> 
     comments and other entries keep their form.
 
     Returns:
-        Whether the entry already existed.
+        The edited section and whether the entry already existed.
     """
-    existed = False
     settings_file = find_settings_file()
     if settings_file is None:
         raise SettingsError("Configuration file 'settings.yml' (or legacy config.yml) not found")
-    raw = _yaml.read(settings_file) or {}
-    config = raw["default"] if isinstance(raw.get("default"), dict) else raw
-    source = config.get("data") if isinstance(config, dict) else None
-
-    def set_entry(current: dict[str, Any]) -> None:
-        # An entry already written with dotted keys is updated where it is.
-        nonlocal existed
-        existing = catalog_locate(name, current)
-        if existing is not None:
-            existed = True
-            holder, key = existing
-            old = holder[key]
-            if not isinstance(old, dict):
-                # A bare path entry becomes a mapping
-                old = {"path": old} if isinstance(old, str) else {}
-                holder[key] = old
-            for field in drop:
-                if field not in entry:
-                    old.pop(field, None)
-            old.update(entry)
-            return
-        node = current
-        parts = name.split(".")
-        for part in parts[:-1]:
-            if not isinstance(node.get(part), dict):
-                node[part] = {}
-            node = node[part]
-        node[parts[-1]] = entry
-
-    if isinstance(source, str):
-
-        def in_split(content: Any) -> Any:
-            content = content if isinstance(content, dict) else {}
-            if isinstance(content.get("data"), dict):
-                set_entry(content["data"])
-                return content
-            if "data" in content or not content:
-                content["data"] = {}
-                set_entry(content["data"])
-                return content
-            # A split file without the data key holds the catalog itself
-            set_entry(content)
-            return {"data": content}
-
-        _yaml.update(in_root(source, settings_file.parent), in_split)
-        return existed
-
-    def in_settings(raw: Any) -> Any:
-        raw = raw if isinstance(raw, dict) else {}
-        config = raw["default"] if isinstance(raw.get("default"), dict) else raw
-        if not isinstance(config.get("data"), dict):
-            config["data"] = {}
-        set_entry(config["data"])
-        return raw
-
-    _yaml.update(settings_file, in_settings)
-    return existed
+    section = edit_section(settings_file, "data", create_split=True)
+    catalog = section.values
+    check_catalog_names([*catalog_names(catalog), name])
+    existed = set_entry(catalog, name, entry, drop)
+    return section, existed
 
 
 def data_add(
@@ -981,17 +923,6 @@ def data_add(
 
     relative = relative_to_root(path, root)
     stored_delimiter = delimiter if type == "csv" else None
-    db.set_data_record(
-        name,
-        path=relative,
-        type=type,
-        delimiter=stored_delimiter,
-        locked=locked,
-        hash=file_hash(path),
-        root=root,
-    )
-    inform(f"Data registered in database: {name}")
-
     entry: dict[str, Any] = {"path": relative, "type": type}
     if stored_delimiter is not None:
         entry["delimiter"] = delimiter
@@ -1000,7 +931,23 @@ def data_add(
     if update_config:
         # An existing entry keeps its other fields (description, notes); the
         # delimiter and lock follow this file
-        existed = _catalog_set(name, entry, drop=("delimiter", "locked"))
+        section, existed = _prepare_entry(name, entry, drop=("delimiter", "locked"))
+    files = (section.path.resolve(),) if update_config else ()
+    digest = file_hash(path)
+    with db.connect(root, write=True, files=files) as connection:
+        if update_config:
+            section.save()
+        db.set_data_record(
+            name,
+            path=relative,
+            type=type,
+            delimiter=stored_delimiter,
+            locked=locked,
+            hash=digest,
+            connection=connection,
+        )
+    inform(f"Data registered in database: {name}")
+    if update_config:
         inform(f"Data spec {'updated in' if existed else 'added to'} config: {name}")
     inform(f'\nYou can now read this data with: data_read("{name}")')
     return entry

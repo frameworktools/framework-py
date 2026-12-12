@@ -15,6 +15,7 @@ from __future__ import annotations
 import contextlib
 import importlib
 import itertools
+import re
 import warnings
 from collections.abc import Iterator, Sequence
 from typing import Any
@@ -43,9 +44,6 @@ from framework._artifacts import (
 from framework.errors import FrameworkError
 
 SAMPLE_DIMS = ("chain", "draw")
-ELEMENT_LIMIT = 100
-ROW_LIMIT = 1000
-_INTERCEPT = "(Intercept)"
 _LIBRARIES = {
     "pymc": "PyMC",
     "numpyro": "NumPyro",
@@ -216,15 +214,6 @@ def _rows(
     return frame
 
 
-def _observed_dims(data: Any) -> set[str]:
-    dims: set[str] = set()
-    for name in ("observed_data", "constant_data", "predictions_constant_data"):
-        group = _group(data, name)
-        if group is not None:
-            dims |= {str(d) for d in group.dims}
-    return dims
-
-
 def _nobs(data: Any) -> int | None:
     observed = _group(data, "observed_data")
     if observed is None or len(observed.data_vars) != 1:
@@ -283,33 +272,53 @@ def _with_classes(document: dict[str, Any], *sources: Any) -> dict[str, Any]:
 
 
 def posterior_document(data: Any) -> dict[str, Any]:
-    """Summarize every named posterior variable of an InferenceData or DataTree.
-
-    Variables indexed by an observation dimension (one shared with observed or constant
-    data) and variables with more than ``ELEMENT_LIMIT`` elements are left out: they
-    describe observations or latent values, not parameters.
-    """
+    """Summarize parameters by their original coordinates, never sample or subject rows."""
     posterior = _group(data, "posterior")
-    skip = _observed_dims(data)
+    observed = set()
+    for group_name in ("observed_data", "constant_data", "predictions_constant_data"):
+        group = _group(data, group_name)
+        if group is not None:
+            # A design matrix also has a feature dimension shared with coefficients.
+            for variable in group.data_vars.values():
+                observed.update(
+                    variable.dims if group_name == "observed_data" else variable.dims[:1]
+                )
     names = []
     for name, array in posterior.data_vars.items():
-        dims = [str(d) for d in array.dims if d not in SAMPLE_DIMS]
-        size = int(np.prod([array.sizes[d] for d in dims])) if dims else 1
-        if skip & set(dims) or size > ELEMENT_LIMIT:
+        dims = set(array.dims) - set(SAMPLE_DIMS)
+        if not set(SAMPLE_DIMS).issubset(array.dims) or dims & observed:
             continue
-        if not np.issubdtype(array.dtype, np.number) or np.issubdtype(array.dtype, np.bool_):
+        if dims and (
+            ("|" in str(name) and not str(name).endswith("_sigma"))
+            or any(str(d).endswith("__factor_dim") for d in dims)
+            or re.search(
+                r"(?:^|_)(?:obs(?:ervation)?s?|subjects?|patients?|individuals?|people|persons?|"
+                r"resid(?:uals?)?|predictions?|predicted|latent|y_hat|y_pred)(?:_|$)",
+                "_".join([str(name), *map(str, dims)]),
+                re.I,
+            )
+        ):
+            continue
+        if any(str(d).startswith(f"{name}_dim_") for d in dims):
+            if str(name) in {"mu", "y_rep", "yhat"}:
+                continue
+            if str(name) not in {"beta", "coef", "coefs", "coefficients", "weights"}:
+                raise FrameworkError(
+                    "Unidentified posterior dimensions. Name the parameter dimensions, "
+                    "pass the fitted Bambi model or share a selected summary table."
+                )
+        if not np.issubdtype(array.dtype, np.number) or np.issubdtype(
+            array.dtype, np.complexfloating
+        ):
             continue
         names.append(str(name))
     if not names:
         raise FrameworkError(
-            "This InferenceData has no posterior parameters to publish: every variable is "
-            "indexed by observation or has more than 100 elements."
+            "There are no posterior parameters with identifiable summary dimensions. "
+            "Pass the fitted Bambi model or share a selected summary table."
         )
     frame = _rows(posterior, [(name, name) for name in names])
-    truncated = len(frame) > ROW_LIMIT
-    coefficients = table(frame.head(ROW_LIMIT), "Posterior summaries", role="coefficients")
-    if truncated:
-        coefficients |= {"row_count": len(frame), "truncated": True}
+    coefficients = table(frame, "Posterior summaries", role="coefficients")
     document = _with_classes(_document(data, "model"), data) | {
         "model": _description("other", inference="bayesian"),
         "tables": [coefficients],
@@ -396,8 +405,8 @@ def _number_text(value: Any) -> str:
     if isinstance(value, (int, np.integer)):
         return str(int(value))
     if isinstance(value, (float, np.floating)):
-        return f"{float(value):.4g}"
-    return str(value)
+        return str(float(value))
+    return "unspecified"
 
 
 def _formulae_design(terms: dict[str, Any], design: _Design, prefix: str) -> None:
@@ -536,7 +545,7 @@ def bambi_document(fit: BambiFit) -> dict[str, Any]:
         group_terms = getattr(component, "group_specific_terms", {}) or {}
         for key, term in terms.items():
             variable = str(getattr(term, "name", key))
-            label = _INTERCEPT if variable == "Intercept" else variable
+            label = variable
             prior = getattr(term, "prior", None)
             if prior is not None:
                 priors.append((label, _prior_text(prior)))
@@ -550,7 +559,7 @@ def bambi_document(fit: BambiFit) -> dict[str, Any]:
             if variable in available:
                 common.append((variable, label))
                 # The exponent of an intercept is a baseline, not a ratio: R leaves it out too
-                if is_parent and label != "(Intercept)":
+                if is_parent and label != "Intercept":
                     ratio.add(variable)
 
     if not common:
@@ -596,7 +605,7 @@ def bambi_document(fit: BambiFit) -> dict[str, Any]:
         + _interval_metrics()
         + _sampling_metrics(data, posterior),
     }
-    if formulas[0]:
+    if formulas[0] and all("~" in f for f in formulas if f):
         document["formula"] = "; ".join(f for f in formulas if f)
     if frame is not None:
         with contextlib.suppress(Exception):

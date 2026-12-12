@@ -118,7 +118,7 @@ class Cloud:
             before = current.get(package["name"])
             if before is None:
                 changes["added"].append(package)
-            elif before["version"] != package["version"]:
+            elif any(before[k] != package[k] for k in ("version", "source", "repo")):
                 changes["changed"].append({"name": package["name"], "from": before, "to": package})
         named = {p["name"] for p in body["packages"]}
         for name, package in current.items():
@@ -479,7 +479,9 @@ def test_push_says_pull_first_pushes_the_rest_and_force_replaces(
     caplog.set_level("INFO", logger="framework")
     result = fw.push_all(force=True, confirm=True)
     assert "Cloud's newer package changes will be replaced" in caplog.text
-    assert all(p["force"] for p in cloud.posts[-2:])
+    assert cloud.posts[-2]["force"]
+    assert not cloud.posts[-1]["force"]
+    assert cloud.posts[-1]["base_revision"] == "rev-1"
     assert "packages" in result["applied"]
     assert lock(project)["revision"] == "rev-2"
 
@@ -542,7 +544,7 @@ def test_requirement_rows() -> None:
 
     assert _row("pandas >= 2.0, <3") == row("pandas", ">=2.0,<3")
     assert _row("tool @ git+https://github.com/owner/tool@v1") == row(
-        "tool", source="github", repo="owner/tool"
+        "tool", source="github", repo="owner/tool", ref="v1"
     )
     assert _row("thing @ https://example.org/thing.whl") is None
     assert _same(row("x", "==1.2"), row("x", "1.2"))
@@ -608,3 +610,222 @@ def test_push_dry_run_reports_a_missing_skill_at_the_top_level(
     monkeypatch.setattr(module, "cloud_token", lambda url: "fw_user")
     result = fw.push_all(dry_run=True)
     assert f"{skill.name} missing" in result["failed"]["skills"]
+    with pytest.raises(CloudError, match=skill.name):
+        fw.push_all(confirm=True)
+
+
+def test_github_revision_survives_the_setup_api(cloud: Cloud, project: Path) -> None:
+    path = project / "pyproject.toml"
+    requirement = "Tool @ git+https://github.com/lab/pkg.git@feature/v2"
+    path.write_text(PYPROJECT.replace("pandas>=2.0", requirement))
+    cloud.packages = [row("requests")]
+    fw.push_all(confirm=True)
+    package = cloud.posts[-1]["packages"][0]
+    assert package == row("Tool", source="github", repo="lab/pkg@feature/v2")
+    cloud.packages.append(package)
+    assert not fw.push_all(dry_run=True)["packages"]["changes"]["changed"]
+    path.write_text(PYPROJECT)
+    fw.pull_all(confirm=True)
+    assert cloud.runs[-1][-1] == requirement.replace(".git@", "@")  # type: ignore[attr-defined]
+    path.write_text(PYPROJECT.replace("pandas>=2.0", requirement.replace("v2", "v3")))
+    fw.push_all(confirm=True)
+    assert cloud.posts[-1]["packages"][0]["repo"] == "lab/pkg@feature/v3"
+
+
+def test_hidden_github_ref_is_read_but_never_silently_changed(
+    cloud: Cloud, project: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cloud.packages = [row("Tool", source="github", repo="lab/pkg")]
+    envelope = cloud.envelope()
+    envelope["layers"][0]["layer"]["packages"] = {
+        "default_packages": {"Tool": {"source": "github", "repo": "lab/pkg", "ref": "v1"}}
+    }
+    monkeypatch.setattr(cloud, "envelope", lambda: envelope)
+    fw.pull_all(confirm=True)
+    assert cloud.runs[-1][-1] == "Tool @ git+https://github.com/lab/pkg@v1"  # type: ignore[attr-defined]
+    (project / "pyproject.toml").write_text(
+        PYPROJECT.replace("pandas>=2.0", "Tool @ git+https://github.com/lab/pkg@v2")
+    )
+    assert "separate GitHub revision" in fw.push_all(dry_run=True)["failed"]["packages"]
+    assert not cloud.posts
+
+
+def test_preserves_cloud_spelling_and_equivalent_versions(cloud: Cloud, project: Path) -> None:
+    cloud.packages = [row("Some_Tool", "1.0"), row("requests")]
+    (project / "pyproject.toml").write_text(PYPROJECT.replace("pandas>=2.0", "some-tool==1.0"))
+    fw.push_all(remove=True, confirm=True)
+    assert len(cloud.posts) == 1 and cloud.posts[0]["dry_run"]
+    assert cloud.posts[0]["packages"] == cloud.packages
+
+
+@pytest.mark.parametrize("packages", [[row("a.b"), row("A-b")], [row("a", ">=!!")]])
+def test_bad_cloud_packages_are_isolated(cloud: Cloud, packages: list[dict[str, Any]]) -> None:
+    cloud.packages = packages
+    assert "packages" in fw.push_all(remove=True, dry_run=True)["failed"]
+    assert not cloud.posts
+    assert "packages" in fw.pull_all(dry_run=True)["failed"]
+
+
+def test_pull_can_remove_a_version_constraint(cloud: Cloud, project: Path) -> None:
+    cloud.packages = [row("pandas")]
+    fw.pull_all(overwrite=True, confirm=True)
+    assert '"pandas"' in (project / "pyproject.toml").read_text()
+
+
+@pytest.mark.parametrize("uv", ["uv", None])
+def test_failed_install_restores_project_files_and_continues(
+    cloud: Cloud, project: Path, monkeypatch: pytest.MonkeyPatch, uv: str | None
+) -> None:
+    import framework.packages as packages
+
+    def fail(args: list[str], root: Path) -> int:
+        (root / "pyproject.toml").write_text("incomplete")
+        if uv:
+            (root / "uv.lock").write_text("incomplete")
+        return 1
+
+    (project / "uv.lock").write_text("original")
+    monkeypatch.setattr(packages, "_uv", lambda: uv)
+    monkeypatch.setattr(packages, "_run", fail)
+    with pytest.raises(CloudError, match="exit status 1"):
+        fw.pull_all(confirm=True, overwrite=True)
+    assert (project / "pyproject.toml").read_text() == PYPROJECT
+    assert (project / "uv.lock").read_text() == "original"
+    assert not (project / ".framework/setup.lock.json").exists()
+    assert data_lock(project)["revision"] == "data-1"
+
+
+def test_missing_split_file_cannot_remove_cloud_entries(cloud: Cloud, project: Path) -> None:
+    (project / "settings.yml").write_text("default:\n  project_type: project\n  data: data.yml\n")
+    assert "data_registry" in fw.push_all(remove=True, dry_run=True)["failed"]
+    assert not cloud.data_posts
+    fw.pull_data_registry(confirm=True)
+    assert "inputs.raw.visits" in data_names(project)
+
+
+def test_force_still_rejects_new_edits_after_preview(
+    cloud: Cloud, project: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def race(*args: Any) -> bool:
+        cloud.revision = "new"
+        cloud.data_revision = "new"
+        return True
+
+    monkeypatch.setattr("framework.sync_all._ask", race)
+    with pytest.raises(CloudError, match=r"Packages .*Data registry"):
+        fw.push_all(force=True, remove=True, confirm=True)
+    assert cloud.revision == cloud.data_revision == "new"
+    assert not (project / ".framework/setup.lock.json").exists()
+    assert not (project / ".framework/data.lock.json").exists()
+
+
+@pytest.mark.parametrize("direction", ["pull", "push"])
+def test_edits_while_confirming_require_a_fresh_preview(
+    cloud: Cloud, project: Path, monkeypatch: pytest.MonkeyPatch, direction: str
+) -> None:
+    def edit(*args: Any) -> bool:
+        (project / "pyproject.toml").write_text(PYPROJECT.replace("requests", "httpx"))
+        (project / "settings.yml").write_text(SETTINGS.replace("survey.csv", "edit.csv"))
+        return True
+
+    monkeypatch.setattr("framework.sync_all._ask", edit)
+    with pytest.raises(CloudError, match=r"Dependencies changed.*Data registry changed"):
+        if direction == "pull":
+            fw.pull_all(overwrite=True, confirm=True)
+        else:
+            fw.push_all(remove=True, confirm=True)
+    assert not cloud.runs  # type: ignore[attr-defined]
+    assert all(post["dry_run"] for post in cloud.posts + cloud.data_posts)
+    assert "edit.csv" in (project / "settings.yml").read_text()
+
+
+def test_corrupt_locks_do_not_authorize_a_fresh_push(cloud: Cloud, project: Path) -> None:
+    folder = project / ".framework"
+    folder.mkdir(exist_ok=True)
+    (folder / "data.lock.json").write_text("{")
+    (folder / "setup.lock.json").write_text("{}")
+    failed = fw.push_all(remove=True, dry_run=True)["failed"]
+    assert "data.lock.json" in failed["data_registry"]
+    assert "setup.lock.json" in failed["packages"]
+    assert not cloud.posts and not cloud.data_posts
+    fw.pull_all(confirm=True)
+    assert not fw.push_all(dry_run=True)["failed"]
+
+
+def test_changed_skill_offer_requires_another_preview(
+    cloud: Cloud, project: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import framework.skill_pull as skills
+
+    def change(*args: Any) -> bool:
+        offer = {"source": "cloud", "skills": [], "by_identity": {}}
+        monkeypatch.setattr(skills, "_pull_offer", lambda root, spec: (offer, []))
+        return True
+
+    monkeypatch.setattr("framework.sync_all._ask", change)
+    with pytest.raises(CloudError, match="Skills changed after preview"):
+        fw.pull_all(confirm=True)
+    assert not (project / ".framework/skills.lock.json").exists()
+
+
+@pytest.mark.parametrize(
+    "data",
+    [
+        "survey: {type: csv}",
+        'survey: {path: survey.csv, locked: "false"}',
+        "survey: null",
+        "raw.survey: survey.csv\n    raw: {survey: other.csv}",
+    ],
+)
+def test_bad_local_registry_cannot_authorize_removal(
+    cloud: Cloud, project: Path, data: str
+) -> None:
+    (project / "settings.yml").write_text(f"default:\n  data:\n    {data}\n")
+    assert "data_registry" in fw.push_all(remove=True, dry_run=True)["failed"]
+    assert not cloud.data_posts
+
+
+@pytest.mark.parametrize(
+    "dependency",
+    [
+        "requests[socks]",
+        "requests; python_version < '3.12'",
+        "requests @ https://example.org/a.whl",
+    ],
+)
+def test_unsupported_dependency_blocks_only_packages(
+    cloud: Cloud, project: Path, dependency: str
+) -> None:
+    (project / "pyproject.toml").write_text(PYPROJECT.replace("requests", dependency))
+    with pytest.raises(CloudError, match="Cannot sync requests"):
+        fw.push_all(remove=True, confirm=True)
+    assert not cloud.posts
+    assert cloud.data_posts[-1]["dry_run"] is False
+
+
+def test_local_uv_source_cannot_change_an_incoming_package(cloud: Cloud, project: Path) -> None:
+    (project / "pyproject.toml").write_text(
+        PYPROJECT + '\n[tool.uv.sources]\npolars = { path = "../polars" }\n'
+    )
+    assert "uv source" in fw.pull_all(dry_run=True)["failed"]["packages"]
+
+
+def test_setup_revision_can_change_for_skills_alone(cloud: Cloud, project: Path) -> None:
+    cloud.packages = [row("requests"), row("pandas", ">=2.0")]
+    fw.pull_all(confirm=True)
+    cloud.revision = "skill-edited"
+    cloud.packages.reverse()
+    assert not fw.push_all(dry_run=True)["failed"]
+    assert cloud.posts[-1]["base_revision"] == "skill-edited"
+    assert not cloud.posts[-1]["force"]
+    cloud.revision = "package-edited"
+    cloud.packages[0]["version"] = ">=3.0"
+    assert "Pull first" in fw.push_all(dry_run=True)["failed"]["packages"]
+
+
+def test_package_baseline_after_combined_push(cloud: Cloud, project: Path) -> None:
+    fw.push_all(confirm=True, remove=True)
+    cloud.packages = cloud.posts[-1]["packages"]
+    cloud.revision = "skill-edited"
+    assert not fw.push_all(dry_run=True)["failed"]
+    assert cloud.posts[-1]["base_revision"] == "skill-edited"

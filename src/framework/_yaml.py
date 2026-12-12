@@ -26,6 +26,8 @@ from ruamel.yaml import YAML
 from ruamel.yaml.error import MantissaNoDotYAML1_1Warning
 from ruamel.yaml.representer import RoundTripRepresenter
 
+from framework._files import write_text
+
 _BOOL_TAG = "tag:yaml.org,2002:bool"
 _SHORT_BOOLS = {"y": True, "n": False}
 
@@ -96,7 +98,7 @@ def dump(data: Any) -> str:
 
 def write(path: Path, data: Any) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(dump(data), encoding="utf-8")
+    write_text(path, dump(data))
 
 
 # Editing in place ------------------------------------------------------------
@@ -169,17 +171,6 @@ def update(path: Path, change: Callable[[Any], Any]) -> None:
     sequences are block sequences, and new booleans are ``true`` and ``false``.
     """
     text = path.read_text(encoding="utf-8") if path.is_file() else ""
-    handler = _round_trip()
-    with warnings.catch_warnings():
-        # "1e3" is a string to PyYAML and a float to ruamel; either way it is written
-        # back as it was
-        warnings.simplefilter("ignore", MantissaNoDotYAML1_1Warning)
-        data = handler.load(text) if text.strip() else None
-    result = change(data)
-    data = data if result is None else result
-    out = io.StringIO()
-    handler.dump(data, out)
-    # The version directive is only for ruamel: R and PyYAML read YAML 1.1 anyway
-    written = out.getvalue().removeprefix(_DIRECTIVE)
+    written = update_text(text, change)
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(written, encoding="utf-8")
+    write_text(path, written)

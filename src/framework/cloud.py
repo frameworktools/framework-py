@@ -1111,12 +1111,9 @@ def data_verify(name: str) -> bool:
 
 
 def _zip(folder: Path, target: Path) -> int:
-    from framework._paths import never_published
+    from framework._paths import publish_files
 
-    # Repository config and .env secrets never go out with a folder
-    files = sorted(
-        p for p in folder.rglob("*") if p.is_file() and not never_published(p.relative_to(folder))
-    )
+    files = publish_files(folder)
     if not files:
         raise CloudError(f"Nothing to bundle in {folder}")
     with zipfile.ZipFile(target, "w", zipfile.ZIP_DEFLATED, compresslevel=9) as bundle:
@@ -1268,12 +1265,14 @@ def cloud_publish(
     carries ``version``, ``embed_link``, and ``artifact_url``.
     """
     shown = display_settings(display)
+    from framework._paths import publish_files, stage_tree
+
     sources = [source]
     if source.is_dir():
-        sources = sorted(p for p in source.rglob("*") if p.is_file())
+        sources = publish_files(source)
     elif source.with_name(f"{source.stem}_files").is_dir():
         assets = source.with_name(f"{source.stem}_files")
-        sources += sorted(p for p in assets.rglob("*") if p.is_file())
+        sources += publish_files(assets)
     confirm_private_upload(sources, include_private)
     token = _require_project_token()
     url = cloud_server(scope="project").url
@@ -1333,7 +1332,7 @@ def cloud_publish(
                 bundle = stage / "bundle"
                 bundle.mkdir()
                 shutil.copy2(source, bundle / source.name)
-                shutil.copytree(assets, bundle / assets.name)
+                stage_tree(assets, bundle / assets.name)
                 entrypoint = source.name
             else:
                 html = source

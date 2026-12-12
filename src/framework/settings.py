@@ -20,11 +20,13 @@ from __future__ import annotations
 import os
 import re
 import warnings
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 from framework import _yaml, dotenv
+from framework._files import write_text
 from framework.errors import FrameworkWarning, SettingsError
 from framework.project import find_settings_file
 
@@ -297,6 +299,7 @@ def _resolve_split_files(
     visited: tuple[Path, ...],
     config_root: Path,
     main_keys: frozenset[str],
+    planned: Callable[[Path], str | None] | None = None,
 ) -> Any:
     if not isinstance(config, dict):
         return config
@@ -311,25 +314,31 @@ def _resolve_split_files(
         reference = str(value)
         candidate = Path(reference)
         split_path = (candidate if candidate.is_absolute() else config_root / candidate).resolve()
-        if not split_path.is_file():
+        text = planned(split_path) if planned else None
+        if (planned and text is None) or (not planned and not split_path.is_file()):
             raise SettingsError(f"{reference} not found (referenced from {parent.name})")
         if split_path in visited:
             chain = " -> ".join(str(p) for p in (*visited, split_path))
             raise SettingsError(f"Circular reference detected: {chain}")
 
         try:
-            raw = _yaml.read(split_path)
+            raw = _yaml.load(text) if text is not None else _yaml.read(split_path)
         except Exception as error:
             raise SettingsError(f"Failed to parse split file '{reference}': {error}") from error
 
         split = _select_environment(raw, environment, f"Split file '{reference}'", warn=False)
         split = _resolve_split_files(
-            split, environment, split_path, (*visited, split_path), config_root, main_keys
+            split, environment, split_path, (*visited, split_path), config_root, main_keys, planned
         )
         # Publish credentials are validated while still expressed as env references.
         # Keep that section raw until the final whole-settings evaluation.
         raw_publish = split.get("publish", _MISSING) if isinstance(split, dict) else _MISSING
-        if raw_publish is not _MISSING:
+        if planned is not None:
+            # Upgrades must retain raw expressions and must never embed resolved credentials.
+            if isinstance(split, dict) and key not in split:
+                config[key] = split
+                continue
+        elif raw_publish is not _MISSING:
             split = _evaluate({k: v for k, v in split.items() if k != "publish"})
             split["publish"] = raw_publish
         else:
@@ -524,6 +533,82 @@ def settings(
     return value
 
 
+@dataclass
+class Section:
+    """One editable mapping and its containing round-trip document."""
+
+    path: Path
+    document: dict[str, Any]
+    holder: dict[str, Any]
+    key: str
+    original: str | None
+
+    @property
+    def values(self) -> dict[str, Any]:
+        value = self.holder.get(self.key)
+        if value is None:
+            self.holder[self.key] = value = {}
+        if not isinstance(value, dict):
+            raise SettingsError(f"Expected a mapping for {self.key} in {self.path}")
+        return value
+
+    def save(self) -> None:
+        current = self.path.read_text(encoding="utf-8") if self.path.is_file() else None
+        if current != self.original:
+            raise SettingsError(f"Settings changed while editing {self.path}. Retry the operation.")
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        written = _yaml.round_trip_dump(self.document)
+        write_text(self.path, written)
+        self.original = written
+
+
+def edit_section(
+    main: Path,
+    key: str,
+    environment: str = "default",
+    *,
+    read: Callable[[Path], str | None] | None = None,
+    create_split: bool = False,
+) -> Section:
+    """Find a section without flattening environments, evaluating expressions or losing comments."""
+    path = main
+    visited: set[Path] = set()
+    while True:
+        if path.resolve() in visited:
+            raise SettingsError(f"Circular reference detected: {path}")
+        visited.add(path.resolve())
+        text = (
+            read(path) if read else (path.read_text(encoding="utf-8") if path.is_file() else None)
+        )
+        if text is None and (path == main or not create_split):
+            raise SettingsError(f"Settings file '{path}' does not exist")
+        try:
+            document = _yaml.round_trip_load(text or "")
+        except Exception as error:
+            raise SettingsError(f"Failed to parse settings file '{path}': {error}") from error
+        if document is None:
+            document = {}
+        if not isinstance(document, dict):
+            raise SettingsError(f"Settings file '{path}' must contain a mapping")
+        if _has_environment_sections(document):
+            if "default" not in document:
+                raise SettingsError(f"Missing default environment in {path}")
+            holder = document.setdefault(environment, {})
+            if holder is None:
+                document[environment] = holder = {}
+            if not isinstance(holder, dict):
+                raise SettingsError(f"Expected a mapping for {environment} in {path}")
+        elif path != main and key not in document:
+            # Older split files hold the bare mapping.
+            document = holder = {key: document}
+        else:
+            holder = document
+        reference = holder.get(key)
+        if not _is_file_reference(reference):
+            return Section(path, document, holder, key, text)
+        path = main.parent / str(reference)
+
+
 def _split_values(section: str, values: Mapping[str, Any]) -> dict[str, Any]:
     """Section values wrapped in the section key, as split files hold them.
 
@@ -584,39 +669,9 @@ def settings_write(
             f"Settings file '{path}' does not exist. "
             "Call settings_write(values) without 'section' to create it first."
         )
-    current = _yaml.read(path) or {}
-    if _has_environment_sections(current):
-        environment: str | None = active_environment()
-        env_config = current.get(environment)
+    target = edit_section(path, section, active_environment())
+    if target.path != path:
+        _modify_in_place(target.holder, _split_values(section, values))
     else:
-        # A flat file has no environments: its sections are at the top level.
-        environment = None
-        env_config = current
-    reference = env_config.get(section) if isinstance(env_config, dict) else None
-
-    if isinstance(reference, str) and reference.startswith("settings/"):
-        split_path = path.parent / reference
-        if not split_path.is_file():
-            raise SettingsError(f"Split file '{reference}' does not exist")
-
-        def merge_split(split: Any) -> Any:
-            split = split if isinstance(split, dict) else {}
-            if split and section not in split:
-                # An older split file without the section key: wrap it, as R does.
-                split = {section: split}
-            return _modify_in_place(split, _split_values(section, values))
-
-        _yaml.update(split_path, merge_split)
-        return
-
-    def replace_section(raw: Any) -> Any:
-        raw = raw if isinstance(raw, dict) else {}
-        target = raw
-        if environment is not None:
-            if not isinstance(raw.get(environment), dict):
-                raw[environment] = {}
-            target = raw[environment]
-        target[section] = dict(values)
-        return raw
-
-    _yaml.update(path, replace_section)
+        target.holder[section] = dict(values)
+    target.save()

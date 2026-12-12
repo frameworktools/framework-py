@@ -45,7 +45,7 @@ def scalar(value: Any) -> Any:
         return None
     if isinstance(value, (datetime, date)):
         return value.isoformat()
-    if hasattr(value, "item"):
+    if isinstance(value, np.generic):
         value = value.item()
     if isinstance(value, float) and not math.isfinite(value):
         return None
@@ -53,7 +53,9 @@ def scalar(value: Any) -> Any:
         return value
     if pd.api.types.is_scalar(value) and pd.isna(value):
         return None
-    return str(value)
+    if isinstance(value, (pd.Period, pd.Timedelta, pd.Interval)):
+        return str(value)
+    raise FrameworkError("Only simple scalar values can be shared. Convert the column explicitly.")
 
 
 def _classes(source: Any) -> list[tuple[str, str]]:
@@ -87,7 +89,13 @@ def _document(source: Any, kind: str) -> dict[str, Any]:
         "kind": kind,
         "source": {
             "language": "python",
-            "class": [f"{module}.{name}" for module, name in _classes(source) if name != "object"],
+            "class": [
+                f"pandas.{name}"
+                if module.startswith("pandas.") and name in ("Series", "DataFrame")
+                else f"{module}.{name}"
+                for module, name in _classes(source)
+                if name != "object"
+            ],
         },
         "tables": [],
         "metrics": [],
@@ -99,6 +107,8 @@ def _document(source: Any, kind: str) -> dict[str, Any]:
 
 def _column_type(series: pd.Series) -> str:
     dtype = series.dtype
+    if isinstance(dtype, pd.CategoricalDtype):
+        dtype = series.cat.categories.dtype
     if dtypes.is_bool_dtype(dtype):
         return "boolean"
     if dtypes.is_numeric_dtype(dtype) and not dtypes.is_complex_dtype(dtype):
@@ -124,8 +134,6 @@ def _top(values: pd.Series) -> list[dict[str, Any]]:
     top = []
     for value, count in counts.items():
         value = scalar(value)
-        if isinstance(value, str) and len(value) > TOP_VALUE_LENGTH:
-            value = value[:TOP_VALUE_LENGTH]
         top.append({"value": value, "count": int(count)})
     return top
 
@@ -152,7 +160,9 @@ def _summary(series: pd.Series, kind: str) -> dict[str, Any]:
         "missing": int(series.isna().sum()),
         "distinct": distinct,
     }
-    if kind == "number":
+    if isinstance(series.dtype, pd.CategoricalDtype):
+        summary["top"] = _top(present)
+    elif kind == "number":
         values = present.to_numpy(dtype="float64")
         values = values[np.isfinite(values)]
         if len(values):
@@ -206,6 +216,7 @@ def _default_index(index: pd.Index) -> bool:
 
 def frame_for_export(frame: pd.DataFrame) -> pd.DataFrame:
     """Return the frame with flat column names and any meaningful index as columns."""
+    labels = _labels(frame)
     frame = frame.copy(deep=False)
     columns = _flat_columns(frame)
     frame.columns = pd.Index(range(len(columns)))
@@ -220,6 +231,9 @@ def frame_for_export(frame: pd.DataFrame) -> pd.DataFrame:
         frame = pd.concat([leading, frame.reset_index(drop=True)], axis=1)
         columns = names + columns
     frame.columns = pd.Index(_unique(columns))
+    if labels:
+        frame.attrs["column_labels"] = labels
+    _check_cells(frame)
     return frame
 
 
@@ -303,10 +317,13 @@ def table(
     if len(frame.columns) == 0:
         raise FrameworkError("Artifact tables require at least one column.")
     columns: list[dict[str, Any]] = []
+    labels = _labels(frame) if summarize else {}
     for position, name in enumerate(frame.columns):
         series = frame.iloc[:, position]
         kind = _column_type(series)
         column: dict[str, Any] = {"name": str(name), "type": kind}
+        if str(name) in labels:
+            column["label"] = labels[str(name)]
         if summarize and position < SUMMARY_COLUMNS:
             column["summary"] = _summary(series, kind)
         columns.append(column)
@@ -355,10 +372,29 @@ def _numpy_frame(array: np.ndarray[Any, Any]) -> pd.DataFrame:
     )
 
 
+def _check_cells(frame: pd.DataFrame) -> None:
+    for i, name in enumerate(frame.columns):
+        series = frame.iloc[:, i]
+        if dtypes.is_object_dtype(series.dtype) or isinstance(series.dtype, pd.CategoricalDtype):
+            try:
+                for value in series:
+                    scalar(value)
+            except FrameworkError:
+                raise FrameworkError(
+                    f"Column {str(name)[:80]!r} needs simple scalars. Flatten nested values first."
+                ) from None
+
+
 def as_frame(source: Any) -> pd.DataFrame | None:
     """Convert table-like objects to pandas, or return None."""
     if isinstance(source, TableSlice):
         return source.rows()
+    if isinstance(source, (pd.DataFrame, pd.Series, np.ndarray)) and type(source).__module__.split(
+        "."
+    )[0] not in ("pandas", "numpy"):
+        raise FrameworkError(
+            "Specialized data may contain individual records. Share an aggregate DataFrame."
+        )
     if isinstance(source, pd.DataFrame):
         return source
     if isinstance(source, pd.Series):
@@ -574,7 +610,7 @@ def _statsmodels_description(result: Any) -> dict[str, Any]:
     response = response if isinstance(response, str) else None
     if name in _LINEAR:
         return _description("linear", family="gaussian", link="identity", response=response)
-    if name == "GLM":
+    if name in ("GLM", "GEE"):
         family = _FAMILIES.get(type(model.family).__name__.lower(), type(model.family).__name__)
         link_name = type(model.family.link).__name__.lower()
         return _description(
@@ -595,12 +631,11 @@ def _statsmodels_description(result: Any) -> dict[str, Any]:
         return _description(
             "ordinal", link=links.get(getattr(distr, "name", "")), response=response
         )
+    if name == "RLM":
+        return _description("linear", response=response)
     if name == "PHReg":
         return _description("survival", response=response, exponentiate="Hazard ratio")
     return _description("other", response=response)
-
-
-_INTERCEPTS = {"Intercept": "(Intercept)", "const": "(Intercept)"}
 
 
 def _values(value: Any) -> list[Any]:
@@ -615,12 +650,19 @@ def _coefficients(result: Any, description: dict[str, Any]) -> pd.DataFrame:
         frame = pd.DataFrame(params)
         labels = getattr(model, "_ynames_map", None) or {}
         names = [
-            f"{labels.get(j + 1, frame.columns[j])}: {_INTERCEPTS.get(str(term), term)}"
+            f"{labels.get(j + 1, frame.columns[j])}: {term}"
             for j in range(frame.shape[1])
             for term in frame.index
         ]
     else:
-        names = [str(n) for n in getattr(params, "index", getattr(model, "exog_names", []))]
+        names = [
+            str(n)
+            for n in getattr(
+                params,
+                "index",
+                (getattr(model, "param_names", None) or getattr(model, "exog_names", None) or []),
+            )
+        ]
         if len(names) != len(params):
             names = [f"term_{i + 1}" for i in range(len(params))]
     confidence = np.asarray(result.conf_int())
@@ -637,9 +679,22 @@ def _coefficients(result: Any, description: dict[str, Any]) -> pd.DataFrame:
             "conf_high": confidence[:, 1] if len(confidence) == len(names) else np.nan,
         }
     )
-    frame["term"] = frame["term"].replace(_INTERCEPTS)
     if type(model).__name__ == "MixedLM":
         frame = frame.iloc[: model.k_fe]
+    if type(model).__name__.startswith("ZeroInflated"):
+        frame["component"] = [
+            "inflation" if i < model.k_inflate else "dispersion" if term == "alpha" else "count"
+            for i, term in enumerate(frame["term"])
+        ]
+    if type(model).__name__ == "OrderedModel":
+        frame["component"] = [
+            "slope"
+            if i < model.k_vars
+            else "first threshold"
+            if i == model.k_vars
+            else "log threshold increment"
+            for i in range(len(frame))
+        ]
     if description.get("family") == "negative binomial" and type(model).__name__ != "GLM":
         frame = frame[frame["term"] != "alpha"]
     return frame.reset_index(drop=True)
@@ -717,22 +772,60 @@ def _statsmodels_document(result: Any) -> dict[str, Any]:
         raise FrameworkError("This statsmodels result does not expose coefficient statistics.")
     model = result.model
     name = type(model).__name__
+    if name not in _LINEAR | set(_DISCRETE) | {
+        "GLM",
+        "MixedLM",
+        "QuantReg",
+        "MNLogit",
+        "OrderedModel",
+        "PHReg",
+        "RLM",
+        "GEE",
+        "ZeroInflatedPoisson",
+        "ZeroInflatedNegativeBinomialP",
+        "ZeroInflatedGeneralizedPoisson",
+        "ARIMA",
+        "SARIMAX",
+        "AutoReg",
+    }:
+        raise FrameworkError("Unsupported statsmodels fit. Share a reviewed coefficient table.")
     description = _statsmodels_description(result)
     tables = [table(_coefficients(result, description), "Coefficients", role="coefficients")]
-    metrics = _metrics(
-        (key, getattr(result, key)) for key in _STATSMODELS_METRICS if hasattr(result, key)
-    )
+    fields = list(_STATSMODELS_METRICS)
+    if name in ("RLM", "GEE"):
+        fields = ["nobs", "df_model", "df_resid", "scale", "converged"]
+    metrics = _metrics((key, getattr(result, key, None)) for key in fields)
+    metrics += _metrics([("method", name), ("covariance", getattr(result, "cov_type", None))])
+    if name == "GEE":
+        metrics += _metrics(
+            [("working_correlation", type(model.cov_struct).__name__), ("groups", model.num_group)]
+        )
+    if name == "RLM":
+        metrics += _metrics([("loss", type(model.M).__name__)])
+    if name == "PHReg":
+        metrics += _metrics([("ties", model.ties), ("events", int(np.sum(model.status)))])
+    if name.startswith("ZeroInflated"):
+        metrics += _metrics([("inflation_link", model.inflation)])
+    if name in ("ARIMA", "SARIMAX", "AutoReg"):
+        metrics += _metrics([("frequency", getattr(model.data, "freq", None))])
+        if name == "AutoReg":
+            metrics += _metrics([("lag_count", len(model.ar_lags))])
+        else:
+            for label, order in [("order", model.order), ("seasonal_order", model.seasonal_order)]:
+                if all(isinstance(k, (int, np.integer)) for k in order):
+                    metrics += _metrics([(label, ", ".join(str(int(k)) for k in order))])
     if name != "MixedLM" and hasattr(result, "prsquared"):
         metrics += _metrics([("pseudo_rsquared", result.prsquared)])
     if description.get("family") == "negative binomial":
         alpha = (
             getattr(model.family, "alpha", None)
             if name == "GLM"
-            else dict(zip(result.params.index, result.params, strict=False)).get("alpha")
+            else dict(zip(model.exog_names, result.params, strict=False)).get("alpha")
         )
         if alpha:
             metrics += _metrics([("alpha", alpha), ("theta", 1 / float(alpha))])
     if name == "MixedLM":
+        metrics += _metrics([("estimation", "REML" if result.reml else "ML")])
         random, group_metrics = _random_effects(result)
         tables.append(table(random, "Random effects", role="random_effects"))
         metrics += group_metrics
@@ -749,8 +842,10 @@ def _statsmodels_document(result: Any) -> dict[str, Any]:
         "metrics": metrics,
     }
     formula = getattr(model, "formula", None)
-    if isinstance(formula, str):
+    if isinstance(formula, str) and "~" in formula:
         document["formula"] = formula
+    if name in ("PHReg", "ARIMA", "SARIMAX", "AutoReg"):
+        return document
     # Variables are optional; a design this code can't read leaves them out.
     with contextlib.suppress(Exception):
         document |= _statsmodels_variables(result, tables[0])
@@ -992,7 +1087,7 @@ def _labels(frame: Any) -> dict[str, str]:
         labels = attrs.get(key)
         if isinstance(labels, dict):
             return {
-                str(name): label.strip()
+                str(name): label
                 for name, label in labels.items()
                 if isinstance(label, str) and label.strip()
             }
@@ -1013,7 +1108,7 @@ def _variable(
     if categorical and categories:
         entry["type"] = "boolean" if kind == "boolean" else "categorical"
         if all(levels == categories[0] for levels in categories):
-            entry["levels"] = categories[0][:LEVEL_LIMIT]
+            entry["levels"] = categories[0]
         references = design.references.get(name, set()) if design else set()
         if len(references) == 1 and None not in references:
             entry["reference"] = next(iter(references))
@@ -1022,8 +1117,16 @@ def _variable(
     if label:
         entry["label"] = label
     if series is not None:
-        summary = _summary(series, "string" if entry["type"] == "categorical" else kind)
-        summary.pop("histogram", None)
+        if role == "group":
+            # Even the most common group values can identify individual subjects.
+            summary = {
+                "count": len(series),
+                "missing": int(series.isna().sum()),
+                "distinct": int(series.nunique()),
+            }
+        else:
+            summary = _summary(series, "string" if entry["type"] == "categorical" else kind)
+            summary.pop("histogram", None)
         entry["summary"] = summary
     return entry
 
@@ -1143,14 +1246,13 @@ def _variables_fields(
     coefficients: dict[str, Any],
     prefixed: bool = False,
 ) -> dict[str, Any]:
-    """Cap the variables, then map each coefficient term cell to its parts."""
+    """Deduplicate the variables, then map each coefficient term cell to its parts."""
     seen: set[str] = set()
     kept = []
     for variable in variables:
         if variable["name"] not in seen:
             seen.add(variable["name"])
             kept.append(variable)
-    kept = kept[:VARIABLE_LIMIT]
     names = {v["name"] for v in kept}
     terms = []
     for row in coefficients["rows"]:
@@ -1159,13 +1261,11 @@ def _variables_fields(
         if parts is None and prefixed and isinstance(cell, str) and ": " in cell:
             # Multi-equation tables label each term "<equation>: <term>".
             parts = next((p for name, p in mapping.items() if cell.endswith(f": {name}")), None)
-        if not parts or len(parts) > PART_LIMIT:
+        if not parts:
             continue
         if any(part["variable"] not in names for part in parts):
             continue
         terms.append({"term": cell, "parts": parts})
-        if len(terms) == TERM_LIMIT:
-            break
     fields: dict[str, Any] = {}
     if kept:
         fields["variables"] = kept
@@ -1191,14 +1291,9 @@ def _params(model: Any, keys: Sequence[str]) -> list[tuple[str, Any]]:
 
 
 def _hyperparameter(value: Any) -> Any:
-    """Drop placeholders such as "deprecated" and -1 for "no limit"; trim float32 noise."""
+    """Keep fitted numeric values, including sentinel values for unlimited depth."""
     if isinstance(value, str) and value in ("deprecated", "warn"):
         return None
-    if isinstance(value, (int, float, np.number)) and not isinstance(value, bool):
-        if value < 0:
-            return None
-        if isinstance(value, (float, np.floating)):
-            return float(f"{float(value):.7g}")
     return value
 
 
@@ -1216,13 +1311,19 @@ def _importance_document(
 
 
 def _sklearn_document(model: Any) -> dict[str, Any]:
+    from framework._ml_tables import specialized
+
     name = type(model).__name__
+    if (document := specialized(model)) is not None:
+        return document
     if name.startswith("HistGradientBoosting"):
         raise FrameworkError(
             f"{name} has no feature_importances_. Compute permutation importance with "
             "sklearn.inspection.permutation_importance() and publish the result as a DataFrame."
         )
-    if hasattr(model, "coef_"):
+    if type(model).__module__.startswith(("sklearn.linear_model.", "sklearn.svm.")) and hasattr(
+        model, "coef_"
+    ):
         coef = np.atleast_2d(np.asarray(model.coef_, dtype="float64"))
         intercept = np.atleast_1d(np.asarray(getattr(model, "intercept_", 0.0), dtype="float64"))
         features = _feature_names(model, coef.shape[1])
@@ -1241,7 +1342,7 @@ def _sklearn_document(model: Any) -> dict[str, Any]:
                 estimates.append(float(intercept[row] if len(intercept) > row else intercept[0]))
             terms += [f"{label}{feature}" for feature in features]
             estimates += list(coef[row])
-        logistic = name == "LogisticRegression"
+        logistic = name in ("LogisticRegression", "LogisticRegressionCV")
         binary = logistic and len(coef) == 1
         description = _description(
             "linear_ml",
@@ -1267,6 +1368,8 @@ def _sklearn_document(model: Any) -> dict[str, Any]:
                 *_params(model, ("alpha", "l1_ratio", "C", "penalty", "fit_intercept")),
                 ("n_features", getattr(model, "n_features_in_", None)),
                 ("n_classes", len(classes) if classes else None),
+                ("negative_class", classes[0] if len(classes) == 2 else None),
+                ("positive_class", classes[1] if len(classes) == 2 else None),
             ]
         )
         return (
@@ -1278,7 +1381,9 @@ def _sklearn_document(model: Any) -> dict[str, Any]:
             }
             | variables
         )
-    if hasattr(model, "feature_importances_"):
+    if type(model).__module__.startswith(("sklearn.tree.", "sklearn.ensemble.")) and hasattr(
+        model, "feature_importances_"
+    ):
         importance = np.asarray(model.feature_importances_, dtype="float64")
         document = _importance_document(
             model, _feature_names(model, len(importance)), list(importance), "impurity"
@@ -1292,7 +1397,7 @@ def _sklearn_document(model: Any) -> dict[str, Any]:
         return document
     raise FrameworkError(
         f"publish() accepts fitted scikit-learn models with coef_ or feature_importances_; "
-        f"{name} has neither (is it fitted?)."
+        f"Check that {name} is fitted or supply a reviewed aggregate metrics table."
     )
 
 
@@ -1365,9 +1470,22 @@ def structured(source: Any) -> dict[str, Any] | None:
     Model documents carry aggregates only: no observations, residuals, fitted
     values, or serialized model state.
     """
-    document = _structured(source)
+    try:
+        document = _structured(source)
+    except FrameworkError:
+        raise
+    except Exception:
+        raise FrameworkError(
+            "Cannot summarize safely. Use a fitted result or a reviewed aggregate table."
+        ) from None
     if document is None:
         return None
+    if document.get("kind") in ("model", "test") or (
+        document.get("kind") == "table"
+        and not isinstance(source, (pd.DataFrame, pd.Series, np.ndarray, TableSlice))
+        and not _from(source, "polars")
+    ):
+        _check_result(document)
     # Readable key order: what it is, then the description, then tables and metrics.
     order = (
         "schema",
@@ -1382,6 +1500,49 @@ def structured(source: Any) -> dict[str, Any] | None:
         "terms",
     )
     return {key: document[key] for key in order if key in document} | document
+
+
+def _check_result(document: dict[str, Any]) -> None:
+    """Fail before Cloud would truncate a result or an explicitly selected table."""
+    tables = document["tables"]
+    for t in tables:
+        if t["row_count"] > 1000 or len(t["columns"]) > 50:
+            raise FrameworkError(
+                "Cloud result tables allow 1,000 rows and 50 columns each. "
+                "Select reporting points or a table slice explicitly."
+            )
+    variables = document.get("variables", [])
+    terms = document.get("terms", [])
+    if (
+        len(tables) > 10
+        or len(document["metrics"]) > 50
+        or len(variables) > VARIABLE_LIMIT
+        or len(terms) > TERM_LIMIT
+        or any(len(v.get("levels", [])) > LEVEL_LIMIT for v in variables)
+        or any(len(t["parts"]) > PART_LIMIT for t in terms)
+        or len(document["source"]["class"]) > 20
+        or len(json.dumps(document, allow_nan=False)) > 8_388_608
+    ):
+        raise FrameworkError("Result exceeds Cloud representation limits. Share a selected table.")
+
+    def check(value: Any, limit: int = 200) -> None:
+        if isinstance(value, dict):
+            for key, item in value.items():
+                if key == "top":
+                    check(item, TOP_VALUE_LENGTH)
+                elif key in ("rows", "formula", "value") and limit != TOP_VALUE_LENGTH:
+                    check(item, 10000)
+                else:
+                    check(item, limit)
+        elif isinstance(value, list):
+            for item in value:
+                check(item, limit)
+        elif isinstance(value, str) and len(value) > limit:
+            raise FrameworkError(
+                f"Result exceeds the Cloud limit of {limit} characters for this field."
+            )
+
+    check(document)
 
 
 def _structured(source: Any) -> dict[str, Any] | None:
@@ -1400,8 +1561,20 @@ def _structured(source: Any) -> dict[str, Any] | None:
     frame = as_frame(source)
     if frame is not None:
         return _table_document(source, frame)
-    if _from(source, "statsmodels") and hasattr(source, "params"):
-        return _statsmodels_document(source)
+    if _axes_group(source) is not None:
+        return None
+    if (
+        type(source) is dict
+        or _from(source, "statsmodels", "lifelines")
+        or _has_class(source, "scipy", "TukeyHSDResult")
+    ):
+        from framework._result_tables import statistical
+
+        if (doc := statistical(source)) is not None:
+            return doc
+        raise FrameworkError(
+            "Unsupported statistical result. Use a fitted model or reviewed aggregate DataFrame."
+        )
     if _has_class(source, "xgboost", "XGBModel", "Booster"):
         return _xgboost_document(source)
     if _has_class(source, "lightgbm", "LGBMModel", "Booster"):
@@ -1409,9 +1582,26 @@ def _structured(source: Any) -> dict[str, Any] | None:
     if _from(source, "sklearn"):
         return _sklearn_document(source)
     if _is_test(source):
-        return _test_document(source)
-    if _from(source, "statsmodels"):
-        raise FrameworkError("This statsmodels result does not expose coefficient statistics.")
+        if _from(source, "scipy"):
+            return _test_document(source)
+        # A scalar test protocol carries only two numbers. Never call arbitrary
+        # summary/interval methods or inspect additional attributes here.
+        statistic = _single(source.statistic, "statistic")
+        pvalue = _single(source.pvalue, "p-value")
+        if (
+            not isinstance(statistic, (int, float))
+            or not isinstance(pvalue, (int, float))
+            or not 0 <= pvalue <= 1
+        ):
+            raise FrameworkError("Supply a numeric test statistic and p-value.")
+        return _document(source, "test") | {
+            "test": {
+                "method": _readable(type(source).__name__),
+                "statistic": {"name": "statistic", "value": statistic},
+                "p_value": pvalue,
+            }
+        }
+
     return _bayesian_document(source)
 
 
@@ -1436,8 +1626,30 @@ def _axes_array(source: Any) -> bool:
         isinstance(source, np.ndarray)
         and source.dtype == object
         and source.size > 0
-        and all(_from(item, "matplotlib") for item in source.flat)
+        and all(_has_class(item, "matplotlib", "Axes", "SubFigure") for item in source.flat)
     )
+
+
+def _parent_figure(item: Any) -> Any:
+    figure = item.figure
+    while _has_class(figure, "matplotlib", "SubFigure"):
+        figure = figure.figure
+    return figure
+
+
+def _axes_group(source: Any) -> Any:
+    if _axes_array(source):
+        members = list(source.flat)
+    elif type(source) in (dict, list, tuple) and source:
+        members = list(source.values()) if isinstance(source, dict) else list(source)
+        if not all(_has_class(item, "matplotlib", "Axes", "SubFigure") for item in members):
+            return None
+    else:
+        return None
+    figures = {_parent_figure(item) for item in members}
+    if len(figures) != 1 or None in figures:
+        raise FrameworkError("The panels must share one Figure. Compose them before sharing.")
+    return figures.pop()
 
 
 def _plot_collection(source: Any) -> Any:
@@ -1455,8 +1667,10 @@ def _plot_collection(source: Any) -> Any:
 
 def _figure(source: Any) -> Any:
     """Return the matplotlib Figure behind an Axes, Figure, or seaborn grid."""
-    if _axes_array(source):
-        source = next(iter(source.flat))
+    if (parent := _axes_group(source)) is not None:
+        return parent
+    if _has_class(source, "matplotlib", "SubFigure", "Axes"):
+        return _parent_figure(source)
     figure = source
     for _ in range(3):
         if callable(getattr(figure, "savefig", None)):
@@ -1466,7 +1680,7 @@ def _figure(source: Any) -> Any:
 
 
 def is_figure(source: Any) -> bool:
-    if _axes_array(source):
+    if _axes_group(source) is not None:
         return True
     return _from(source, "matplotlib", "seaborn") and _figure(source) is not None
 
@@ -1539,6 +1753,15 @@ def save_figure(source: Any, directory: Path, svg: bool = True) -> Path:
     axes backgrounds are cleared, and other colors stay.
     """
     figure = _figure(source)
+    if _has_class(figure, "matplotlib", "Figure") and not (
+        figure.axes
+        or figure.texts
+        or figure.artists
+        or figure.images
+        or figure.legends
+        or figure.patches
+    ):
+        raise FrameworkError("This figure is empty. Draw the panels before sharing.")
     keep = _background.get() == "keep"
     options: dict[str, Any] = {"bbox_inches": "tight", "facecolor": "white" if keep else "auto"}
     with contextlib.nullcontext() if keep else _unpainted(figure):
@@ -1578,6 +1801,29 @@ def _styler_html(source: Any, directory: Path) -> Path:
 
 def rendered(source: Any, directory: Path, cloud: bool) -> Path | None:
     """Write figures, formatted tables, and charts to their file formats, or return None."""
+    if _has_class(source, "matplotlib", "Animation") or _has_class(
+        source, "plotnine", "PlotnineAnimation"
+    ):
+        raise FrameworkError("Render the animation explicitly or provide a single static figure.")
+    if _has_class(source, "plotnine", "ggplot", "Compose") or _has_class(source, "seaborn", "Plot"):
+        import matplotlib.pyplot as plt
+        from matplotlib.figure import Figure
+
+        before = set(plt.get_fignums())
+        try:
+            if _has_class(source, "seaborn", "Plot"):
+                figure = Figure()
+                source.on(figure).plot()
+            else:
+                figure = source.draw(show=False)
+            return save_figure(figure, directory, svg=cloud)
+        except Exception:
+            raise FrameworkError(
+                "Could not render the composition. Supply a finished Figure or SVG."
+            ) from None
+        finally:
+            for number in set(plt.get_fignums()) - before:
+                plt.close(number)
     source = _plot_collection(source)
     exporters: list[tuple[Callable[[Any], bool], Callable[[Any, Path], Path]]] = [
         (is_figure, lambda s, d: save_figure(s, d, svg=cloud)),

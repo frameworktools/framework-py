@@ -21,13 +21,13 @@ from typing import Any, overload
 import pandas as pd
 
 from framework import _csv, db
+from framework._files import check_destination, check_destinations, recover_files, staged_file
 from framework._log import inform
 from framework._paths import output_directory, relative_to_root
 from framework._private import private_read_note, warn_public_save
 from framework.errors import (
     FrameworkError,
     FrameworkWarning,
-    IntegrityError,
     UnsupportedFormatError,
 )
 from framework.integrity import file_hash
@@ -62,20 +62,6 @@ def _output_file(kind: str, public: bool, file_name: str) -> Path:
     path = _folder(kind, public) / file_name
     path.parent.mkdir(parents=True, exist_ok=True)
     return path
-
-
-def _check_overwrite(path: Path, overwrite: bool) -> None:
-    if path.exists() and not overwrite:
-        raise FrameworkError(f"File already exists: {path}. Use overwrite=True to replace.")
-
-
-def _check_locked(caller: str, path: Path) -> None:
-    """An output never replaces locked data."""
-    from framework.data import locked_data_at, locked_message
-
-    held = locked_data_at(path)
-    if held is not None:
-        raise IntegrityError(locked_message(caller, held, "Save under another name."))
 
 
 def _result_name(path: Path) -> str:
@@ -143,8 +129,16 @@ def save_table(
     if format not in _TABLE_FORMATS:
         raise FrameworkError(f"format must be one of {', '.join(_TABLE_FORMATS)}")
     path = _output_file("tables", public, f"{name}{_TABLE_FORMATS[format]}")
-    _check_overwrite(path, overwrite)
-    _check_locked("save_table()", path)
+    check_destination(path, "save_table()", overwrite)
+    with staged_file(path) as temporary:
+        _write_table(data, temporary, format, kwargs)
+    inform(f"Saved table to {path}")
+    _record(path, "table", public)
+    warn_public_save(path, public)
+    return path
+
+
+def _write_table(data: pd.DataFrame, path: Path, format: str, kwargs: dict[str, Any]) -> None:
     if format == "csv":
         if kwargs:
             # The same readr form, with the caller's pandas options on top
@@ -162,10 +156,6 @@ def save_table(
                 'xlsx tables need openpyxl. Install with: pip install "framework-py[excel]"'
             ) from error
         data.to_excel(path, index=False, **kwargs)
-    inform(f"Saved table to {path}")
-    _record(path, "table", public)
-    warn_public_save(path, public)
-    return path
 
 
 def _current_figure() -> Any:
@@ -332,18 +322,24 @@ def save_figure(
             "(plotnine), or be None to save the current matplotlib figure"
         )
     paths = [_output_file("figures", public, f"{name}.{kind}") for kind in formats]
-    for path in paths:
-        _check_overwrite(path, overwrite)
+    check_destinations(paths, "save_figure()", overwrite)
 
     for kind, path in zip(formats, paths, strict=True):
-        if hasattr(figure, "savefig"):
-            _save_matplotlib(figure, path, kind, width, height, dpi, kwargs)
-        elif _is_composition(figure):
-            _save_composition(figure, path, kind, width, height, dpi, kwargs)
-        else:
-            figure.save(
-                path, width=width, height=height, dpi=dpi, units="in", verbose=False, **kwargs
-            )
+        with staged_file(path) as temporary:
+            if hasattr(figure, "savefig"):
+                _save_matplotlib(figure, temporary, kind, width, height, dpi, kwargs)
+            elif _is_composition(figure):
+                _save_composition(figure, temporary, kind, width, height, dpi, kwargs)
+            else:
+                figure.save(
+                    temporary,
+                    width=width,
+                    height=height,
+                    dpi=dpi,
+                    units="in",
+                    verbose=False,
+                    **kwargs,
+                )
         inform(f"Saved figure to {path}")
         _record(path, "figure", public)
         warn_public_save(path, public)
@@ -427,17 +423,10 @@ def save_model(model: Any, name: str, public: bool = False, overwrite: bool = Tr
             )
             rows_warned = True
     path = _output_file("models", public, f"{name}.pkl")
-    _check_overwrite(path, overwrite)
-    _check_locked("save_model()", path)
-    # Pickle to a temporary file first, so a failed dump leaves any existing model intact
-    descriptor, temp = tempfile.mkstemp(prefix=f".{path.stem}.", suffix=".tmp", dir=path.parent)
-    try:
-        with os.fdopen(descriptor, "wb") as handle:
-            pickle.dump(model, handle)
-        Path(temp).replace(path)
-    except BaseException:
-        Path(temp).unlink(missing_ok=True)
-        raise
+    check_destination(path, "save_model()", overwrite)
+    with staged_file(path) as temporary, temporary.open("wb") as handle:
+        temporary.chmod(0o600)
+        pickle.dump(model, handle)
     inform(f"Saved model to {path}")
     _record(path, "model", public)
     if not rows_warned:
@@ -535,12 +524,17 @@ def save_report(
         raise FrameworkError(f"File not found: {source}")
     folder = _folder("reports", public)
     destination = folder / (source.name if name is None else f"{name}{source.suffix}")
-    _check_overwrite(destination, overwrite)
+    check_destination(destination, "save_report()", overwrite)
     if move:
-        shutil.move(source, destination)
+        check_destination(source, "save_report()")
+    if destination.exists() and destination.samefile(source):
+        raise FrameworkError("The report source and destination are the same file.")
+    with staged_file(destination) as temporary:
+        shutil.copyfile(source, temporary)
+    if move:
+        source.unlink()
         inform(f"Moved report to {destination}")
     else:
-        shutil.copyfile(source, destination)
         inform(f"Saved report to {destination}")
     _record(destination, "report", public)
     return destination
@@ -606,7 +600,7 @@ def save_notebook(
 
     folder = _folder("notebooks", public)
     destination = folder / f"{name or source.stem}{_NOTEBOOK_FORMATS[format]}"
-    _check_overwrite(destination, overwrite)
+    check_destination(destination, "save_notebook()", overwrite)
 
     with tempfile.TemporaryDirectory(prefix="save_notebook_") as temp:
         command = [quarto, "render", str(source.resolve()), "--output-dir", temp, "--to", format]
@@ -626,13 +620,21 @@ def save_notebook(
         )
         if not outputs:
             raise FrameworkError(f"No {format} output found after rendering")
-        shutil.copyfile(outputs[0], destination)
         assets = outputs[0].with_name(f"{outputs[0].stem}_files")
+        files = [(outputs[0], destination)]
         if assets.is_dir():
-            # Without embedding, the page links to its supporting folder by the source's name
+            # Keep unrelated files in a pre-existing supporting folder.
             target = destination.parent / assets.name
-            shutil.rmtree(target, ignore_errors=True)
-            shutil.copytree(assets, target)
+            files.extend(
+                (p, target / p.relative_to(assets)) for p in assets.rglob("*") if p.is_file()
+            )
+        destinations = [dest for _, dest in files]
+        check_destinations(destinations, "save_notebook()", overwrite)
+        with recover_files(destinations):
+            for src, dest in files:
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                with staged_file(dest) as temporary:
+                    shutil.copyfile(src, temporary)
     inform(f"Saved notebook to {destination}")
     _record(destination, "notebook", public)
     return destination

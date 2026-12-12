@@ -36,7 +36,7 @@ from typing import Any
 import pandas as pd
 
 from framework._log import inform
-from framework._paths import never_published, rendered_page
+from framework._paths import publish_files, rendered_page
 from framework._private import (
     confirm_private_upload,
     include_private_arg,
@@ -257,9 +257,7 @@ def upload_file(path: Path, dest: str, bucket: Bucket) -> str:
 
 
 def _files(folder: Path, recursive: bool, pattern: str | None) -> list[Path]:
-    found = folder.rglob("*") if recursive else folder.iterdir()
-    # Repository config and .env secrets never go out with a folder
-    files = sorted(p for p in found if p.is_file() and not never_published(p.relative_to(folder)))
+    files = publish_files(folder, recursive)
     if pattern is not None:
         # Matched against the path inside the folder, so the folder's own location and its
         # parents' names never match
@@ -352,7 +350,7 @@ def _slug_ignored(slug: str | bool | None) -> None:
 
 _ACCEPTED = (
     "publish() accepts a file or rendered folder; a pandas or polars DataFrame or Series; a "
-    "numpy array; a pandas Styler; a scipy.stats test result; a statsmodels results object; "
+    "numpy array; a pandas Styler; a scipy.stats test result; a supported statistical result; "
     "a fitted scikit-learn, xgboost, or lightgbm model; an ArviZ InferenceData; a matplotlib "
     "Figure or Axes or a seaborn plot; a plotly Figure; or an altair chart."
 )
@@ -362,11 +360,13 @@ def _is_notebook(path: Path) -> bool:
     return path.is_file() and path.suffix.lower() in (".qmd", ".ipynb", ".rmd")
 
 
-def _artifact_file(source: Any, directory: Path, cloud: bool = False) -> Path:
+def _artifact_file(
+    source: Any, directory: Path, cloud: bool = False, *, check_table_limits: bool = False
+) -> Path:
     """Export a supported object to one file without serializing model internals.
 
     Cloud receives typed JSON documents (``table.json``, ``model.json``, ``test.json``) and
-    SVG figures. Buckets receive CSV tables, PNG figures, and HTML model summaries. Both
+    SVG figures. Buckets receive CSV tables, PNG figures, and typed JSON summaries. Both
     receive Styler tables as HTML, plotly figures as HTML, and altair charts as Vega-Lite.
     """
     from framework import _artifacts
@@ -377,6 +377,8 @@ def _artifact_file(source: Any, directory: Path, cloud: bool = False) -> Path:
     if cloud:
         document = _artifacts.structured(source)
         if document is not None:
+            if check_table_limits and document["kind"] == "table":
+                _artifacts._check_result(document)
             path = directory / f"{document['kind']}.json"
             path.write_text(json.dumps(document, allow_nan=False), encoding="utf-8")
             return path
@@ -385,17 +387,6 @@ def _artifact_file(source: Any, directory: Path, cloud: bool = False) -> Path:
     if frame is not None:
         path = directory / "table.csv"
         _artifacts.frame_for_export(frame).to_csv(path, index=False)
-        return path
-    if type(source).__module__.startswith("statsmodels") and callable(
-        getattr(source, "summary", None)
-    ):
-        path = directory / "model.html"
-        summary = source.summary().as_html()
-        path.write_text(
-            '<!doctype html><html><head><meta charset="utf-8"><title>Model results</title>'
-            "</head><body>" + summary + "</body></html>",
-            encoding="utf-8",
-        )
         return path
     document = _artifacts.structured(source)
     if document is not None:
@@ -431,14 +422,14 @@ def _publish_legacy(
     Args:
         source: A file, a rendered folder, or an object. Accepted objects are pandas and
             polars DataFrames and Series, numpy arrays with one or two dimensions, pandas
-            Styler tables, scipy.stats test results, statsmodels results, fitted
+            Styler tables, SciPy tests, statsmodels and lifelines results, fitted
             scikit-learn, xgboost, and lightgbm models, matplotlib Figures and Axes, seaborn
             plots and grids, plotly Figures, and altair charts. On Framework Cloud, tables
             become typed tables with column summaries (every row is kept), tests and models
             become structured summaries, and static plots become SVG. Model exports carry
             coefficients, importance, and fit statistics, never observations, residuals, or
-            serialized models. Buckets receive CSV tables, PNG figures, and HTML model
-            summaries; Styler tables, plotly figures, and altair charts keep their HTML or
+            serialized models. Buckets receive CSV tables, PNG figures, and typed JSON
+            summaries. Styler tables, plotly figures, and altair charts keep their HTML or
             Vega-Lite form everywhere.
         dest: Where to put it in the bucket. Default: the source's name.
         connection: A storage bucket name. Default: the project's default bucket.
@@ -478,7 +469,7 @@ def _publish_legacy(
     if not isinstance(source, (str, Path)):
         with tempfile.TemporaryDirectory(prefix="fw_artifact_") as temp:
             is_cloud = to != "github" and _target(connection, to) == "cloud"
-            path = _artifact_file(source, Path(temp), cloud=is_cloud)
+            path = _artifact_file(source, Path(temp), cloud=is_cloud, check_table_limits=is_cloud)
             if kind is None and is_cloud and path.name in ("table.json", "model.json", "dag.json"):
                 kind = path.stem
             return _publish_legacy(
@@ -576,7 +567,7 @@ def publish(
     Args:
         source: A file, a rendered folder, or an object. Accepted objects are pandas and
             polars DataFrames and Series, numpy arrays with one or two dimensions, pandas
-            Styler tables, scipy.stats test results, statsmodels results, fitted
+            Styler tables, SciPy tests, statsmodels and lifelines results, fitted
             scikit-learn, xgboost, and lightgbm models, ArviZ InferenceData (alone or with
             the Bambi model that produced it, through ``model``), matplotlib Figures and Axes
             (including ArviZ plots), seaborn plots and grids, plotly Figures, and altair
@@ -584,9 +575,12 @@ def publish(
             (every row is kept, or the rows named by ``rows``), tests and models become
             structured summaries, and static plots become SVG. Model exports carry
             coefficients, importance, and fit statistics, never observations, residuals,
-            posterior draws, or serialized models.
+            posterior draws, or serialized models. Named dictionaries compare fitted
+            models or Kaplan-Meier curves. Review labels and small groups before sharing.
+            Explicit tables and figures can contain individual records. A panel shares
+            its entire figure, including plotnine compositions and seaborn grids.
             A ``networkx.DiGraph`` becomes a DAG (see ``publish_dag()``).
-            Buckets receive CSV tables, PNG figures, and HTML model summaries; Styler tables,
+            Buckets receive CSV tables, PNG figures, and typed JSON summaries. Styler tables,
             plotly figures, and altair charts keep their HTML or Vega-Lite form everywhere.
         dest: Where to put it in the bucket. Default: the source's name.
         connection: A storage bucket name. Default: the project's default bucket.
@@ -614,7 +608,7 @@ def publish(
         share_unlisted: Explicitly allow collection readers to access an unlisted artifact.
         model: The Bambi model whose ``fit()`` returned ``source``, an InferenceData:
             ``publish(idata, model=model)``. The model adds its family, formula, priors,
-            group-level effects, and variables to the posterior summaries.
+            group-level standard deviations, and variables to the posterior summaries.
         display: What embeds show, on Framework Cloud: settings by name, such as
             ``{"legend": False, "code": True}``. True shows an item and False hides it;
             settings left out keep their value. Other destinations ignore it.
@@ -624,7 +618,7 @@ def publish(
             column summaries still cover every row, and the reader names the rows it shows.
             Use this rather than ``publish(df.head())``, which publishes a 5-row table.
             A sensitive project still asks before publishing a slice or a profile, since
-            summaries can show values such as the most frequent strings. A storage bucket
+            frequent values, numeric ranges, and dates may identify people. A storage bucket
             (``to="bucket"``) takes no ``rows``: its plain CSV can't record which rows were
             sent. Default: every row.
         background: Matplotlib, seaborn, and ArviZ figures only. ``"transparent"`` (the

@@ -17,12 +17,13 @@ import re
 import sqlite3
 import time
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from importlib import resources
 from pathlib import Path
 
+from framework._files import recover_files
 from framework.project import find_settings_file
 
 DB_NAME = "framework.db"
@@ -71,12 +72,15 @@ def ensure_db(root: str | Path | None = None) -> Path:
 
 
 @contextmanager
-def connect(root: str | Path | None = None, *, write: bool = False) -> Iterator[sqlite3.Connection]:
+def connect(
+    root: str | Path | None = None, *, write: bool = False, files: tuple[Path, ...] = ()
+) -> Iterator[sqlite3.Connection]:
     """A connection to framework.db that commits on success and always closes.
 
     With ``write``, the block is one ``BEGIN IMMEDIATE`` transaction: it takes the write
     lock first, so a row check and the insert that follows can't interleave with another
-    process. Either way, a locked database is waited on for up to 30 seconds.
+    process. Files replaced during this transaction can be included in rollback
+    by passing their paths in files. Either way, wait for locks for up to 30 seconds.
     """
     path = ensure_db(root)
     connection = (
@@ -89,11 +93,13 @@ def connect(root: str | Path | None = None, *, write: bool = False) -> Iterator[
         if write:
             connection.execute("BEGIN IMMEDIATE")
             try:
-                yield connection
+                with recover_files(files) if files else nullcontext():
+                    yield connection
+                    connection.execute("COMMIT")
             except BaseException:
-                connection.execute("ROLLBACK")
+                if connection.in_transaction:
+                    connection.execute("ROLLBACK")
                 raise
-            connection.execute("COMMIT")
         else:
             with connection:
                 yield connection
@@ -191,19 +197,20 @@ def set_data_record(
     locked: bool,
     hash: str | None,
     root: str | Path | None = None,
+    connection: sqlite3.Connection | None = None,
 ) -> None:
     """Insert or update a ``data`` row, as R's ``.set_data()`` does."""
     now = timestamp()
-    with connect(root, write=True) as connection:
-        exists = connection.execute("SELECT 1 FROM data WHERE name = ?", (name,)).fetchone()
+    with nullcontext(connection) if connection is not None else connect(root, write=True) as writer:
+        exists = writer.execute("SELECT 1 FROM data WHERE name = ?", (name,)).fetchone()
         if exists:
-            connection.execute(
+            writer.execute(
                 "UPDATE data SET path = ?, type = ?, delimiter = ?, locked = ?, hash = ?, "
                 "last_read_at = ?, updated_at = ? WHERE name = ?",
                 (path, type, delimiter, int(locked), hash, now, now, name),
             )
         else:
-            connection.execute(
+            writer.execute(
                 "INSERT INTO data (name, path, type, delimiter, locked, hash, last_read_at, "
                 "created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (name, path, type, delimiter, int(locked), hash, now, now, now),

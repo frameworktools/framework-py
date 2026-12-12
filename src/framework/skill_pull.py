@@ -755,6 +755,7 @@ def _pull_run(
     opt: dict[str, Any],
     dry_run: bool,
     notes: list[str] | None = None,
+    expected: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Plan a pull (or upgrade) against the project, and apply it unless ``dry_run``.
     The caller holds the sync lock for a real run."""
@@ -770,6 +771,10 @@ def _pull_run(
     plan = planner.plan(disk, lock, offer, opt)
     if dry_run:
         return {"steps": plan.steps, "lock": lock, "errors": errors, "backups": {}}
+    if expected is not None and (
+        offer["source"] != expected["source"] or plan.steps != expected["steps"]
+    ):
+        raise FrameworkError("Skills changed after preview. Run the pull again.")
     steps, final, backups = _apply(root, plan, lock, _sources(offer), disk)
     _save_changed(root, before, final)
     return {"steps": steps, "lock": final, "errors": errors, "backups": backups}
@@ -822,6 +827,16 @@ def pull_skills(
         ProjectServerMissingError: When ``.env`` has ``FW_PROJECT_TOKEN`` but no
             ``FW_CLOUD_URL``.
     """
+    return _pull_skills(project_path, overwrite, dry_run)
+
+
+def _pull_skills(
+    project_path: str | Path,
+    overwrite: bool,
+    dry_run: bool,
+    *,
+    expected: dict[str, Any] | None = None,
+) -> dict[str, Any]:
     from framework._agents_md import refresh_skills
     from framework._log import inform, show_messages
     from framework.ai import _installed_spec
@@ -844,7 +859,7 @@ def pull_skills(
         "scope": "all",
     }
     with _lock(root) if not dry_run else nullcontext():
-        done = _pull_run(root, offer, opt, dry_run, notes)
+        done = _pull_run(root, offer, opt, dry_run, notes, expected)
     rows = _rows(done["steps"], "pull", done["lock"], done["errors"])
 
     if not dry_run and dirs:

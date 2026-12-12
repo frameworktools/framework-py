@@ -118,7 +118,7 @@ def test_table_summaries(tmp_path: Path) -> None:
     assert cols["visit"]["summary"]["max"] == "2026-03-04T00:00:00"
     assert cols["day"]["summary"]["min"] == "2026-01-01"
     assert cols["enrolled"]["summary"]["top"][0] == {"value": True, "count": 3}
-    assert cols["note"]["summary"]["top"][0] == {"value": "x" * 80, "count": 2}
+    assert cols["note"]["summary"]["top"][0] == {"value": long, "count": 2}
     score = cols["score"]["summary"]
     assert score["count"] == 4 and score["missing"] == 1 and score["distinct"] == 3
     assert score["mean"] == pytest.approx(8 / 3)
@@ -309,7 +309,7 @@ def test_statsmodels_linear_and_glm(tmp_path: Path) -> None:
             "conf_low",
             "conf_high",
         ]
-        assert table["rows"][0][0] == "(Intercept)"
+        assert table["rows"][0][0] == "Intercept"
         assert table["rows"][1][1] == pytest.approx(fit.params.iloc[1])
         assert metrics(document)["nobs"] == 200
         assert document["formula"]
@@ -339,7 +339,7 @@ def test_statsmodels_discrete_models(tmp_path: Path) -> None:
         assert document["model"].get("exponentiate") == exponentiate
         assert "pseudo_rsquared" in metrics(document)
         terms = [row[0] for row in document["tables"][0]["rows"]]
-        assert terms == ["(Intercept)", "x"]
+        assert terms == ["Intercept", "x"]
     assert metrics(document)["theta"] == pytest.approx(1 / fit.params["alpha"])
 
 
@@ -356,7 +356,7 @@ def test_statsmodels_mixed_and_quantile(tmp_path: Path) -> None:
         "link": "identity",
         "response": "y_mixed",
     }
-    assert [row[0] for row in document["tables"][0]["rows"]] == ["(Intercept)", "x"]
+    assert [row[0] for row in document["tables"][0]["rows"]] == ["Intercept", "x"]
     random = document["tables"][1]
     assert random["role"] == "random_effects"
     assert list(columns(document, 1)) == ["group", "term", "variance", "std_dev"]
@@ -386,7 +386,7 @@ def test_statsmodels_multinomial(tmp_path: Path) -> None:
     check_model(path, document)
     assert document["model"]["type"] == "multinomial"
     terms = [row[0] for row in document["tables"][0]["rows"]]
-    assert terms == ["1: (Intercept)", "1: x", "2: (Intercept)", "2: x"]
+    assert terms == ["1: Intercept", "1: x", "2: Intercept", "2: x"]
     assert document["tables"][0]["rows"][1][1] == pytest.approx(fit.params.iloc[1, 0])
     assert document["tables"][0]["rows"][1][5] == pytest.approx(fit.conf_int().iloc[1, 0])
 

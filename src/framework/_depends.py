@@ -24,6 +24,7 @@ import hashlib
 import json
 import os
 import pickle
+import sqlite3
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -155,7 +156,10 @@ def key(dependencies: list[Dependency]) -> str:
 
 def recorded(name: str) -> tuple[str, list[Dependency]] | None:
     """The key and dependencies stored for a cache entry, or None."""
-    text = db.get_meta(META_PREFIX + name)
+    return decode(db.get_meta(META_PREFIX + name))
+
+
+def decode(text: str | None) -> tuple[str, list[Dependency]] | None:
     if not text:
         return None
     try:
@@ -169,21 +173,20 @@ def recorded(name: str) -> tuple[str, list[Dependency]] | None:
         return None
 
 
-def record(name: str, dependencies: list[Dependency] | None) -> None:
+def record(
+    connection: sqlite3.Connection, name: str, dependencies: list[Dependency] | None
+) -> None:
+    """Write metadata in the cache writer's transaction."""
     if dependencies is None:
-        forget(name)
+        connection.execute("DELETE FROM meta WHERE key = ?", (META_PREFIX + name,))
         return
     document = {"key": key(dependencies), "dependencies": [d.record() for d in dependencies]}
-    db.set_meta(META_PREFIX + name, json.dumps(document))
-
-
-def forget(name: str | None = None) -> None:
-    """Remove the stored dependencies of one entry, or of every entry."""
-    with db.connect() as connection:
-        if name is None:
-            connection.execute("DELETE FROM meta WHERE key LIKE ?", (META_PREFIX + "%",))
-        else:
-            connection.execute("DELETE FROM meta WHERE key = ?", (META_PREFIX + name,))
+    now = db.timestamp()
+    connection.execute(
+        "INSERT INTO meta (key, value, created_at, updated_at) VALUES (?, ?, ?, ?) "
+        "ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at",
+        (META_PREFIX + name, json.dumps(document), now, now),
+    )
 
 
 def recheck(dependencies: list[Dependency]) -> tuple[list[Dependency], list[str]]:
@@ -201,7 +204,10 @@ def recheck(dependencies: list[Dependency]) -> tuple[list[Dependency], list[str]
         try:
             fresh = _resolve_reference(dependency.ref)
         except FrameworkError:
-            changed.append(dependency.name())
+            # A restored file must invalidate a fallback even if its bytes are identical.
+            current.append(Dependency(dependency.kind, dependency.ref, "missing"))
+            if dependency.hash != "missing":
+                changed.append(dependency.name())
             continue
         current.append(fresh)
         if fresh.hash != dependency.hash:
